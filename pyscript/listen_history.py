@@ -135,8 +135,11 @@ def _classify_source(
     Returns (media_source, content_type) tuple.
     Priority: TTS → podcast/audiobook → Spotify URI → MA content_id → fallback.
     """
-    content_id = (media_content_id or "").lower()
-    ct_attr = (media_content_type or "").lower()
+    # _safe_str: HA renders service-data templates to native types, so a
+    # player reporting media_content_id "-1" (TuneIn radio mirrored by MA)
+    # arrives here as the int -1, and .lower() on it raised AttributeError.
+    content_id = _safe_str(media_content_id).lower()
+    ct_attr = _safe_str(media_content_type).lower()
     cfg = load_entity_config()
     sp_entity = cfg.get("spotifyplus_entity", "")
 
