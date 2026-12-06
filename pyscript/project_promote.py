@@ -1,9 +1,10 @@
 """Project Promotion Engine — Project Awareness for Voice Agents.
 
 Reads /config/projects/*.md files with YAML frontmatter, filters by status
-(active/blocked), and promotes project data to L2 memory keys and L1
-input_text helpers for hot context injection. Supports optional LLM-generated
-summaries cached by body hash.
+(active/blocked), and promotes project data to L2 memory keys and L1 sensors
+(state.set) for hot context injection. Supports optional LLM-generated
+summaries cached by body hash. Tracks each project's status between syncs and
+fires ai_project_status_changed when one changes.
 """
 import os
 import time
@@ -16,23 +17,32 @@ from shared_utils import build_result_entity_name
 # Project Promotion Engine — Project Awareness for Voice Agents
 # =============================================================================
 # Promotes project data from /config/projects/*.md files to L2 memory and
-# L1 input_text helpers for hot context injection.
+# L1 sensors (state.set) for hot context injection.
 #
 # Services:
-#   pyscript.project_promote_now
+#   pyscript.project_promote_now (supports_response="optional")
 #     On-demand project promotion. Reads markdown files with YAML frontmatter,
-#     filters active/blocked projects, writes to L2 memory, updates L1 helpers.
-#     Called by automations (periodic sync, manual trigger) and at startup.
+#     filters active/blocked projects, writes to L2 memory, updates L1 sensors.
+#     Called by the project_sync blueprint (periodic, manual, startup), the AI
+#     dashboard's Promote Now button, and this module's startup + 30-min cron.
+#     Returns a result dict when the caller asks for a response.
 #
 # Key design:
 #   - Source of truth: /config/projects/*.md with YAML frontmatter
-#   - L2 keys: project:{filename-slug}
-#   - L1 helpers: input_text.ai_project_hot_context_line, _active_projects_summary
-#   - Stale flag: input_boolean.ai_project_data_stale (set on scan failure)
+#   - L2 keys: project:{filename-slug} (memory.py stores it as project_{slug})
+#   - L1 sensors: sensor.ai_project_hot_context_line,
+#     sensor.ai_active_projects_summary (full text in the full_text attribute)
+#   - Stale flag: sensor.ai_project_data_stale (on after a scan failure)
+#   - Last sync: sensor.ai_project_last_sync
 #   - Promote cache: 5 min TTL to debounce rapid triggers
+#   - In-flight guard: a non-forced call while a promotion runs is skipped
+#   - Status tracking: each project's status is compared with the last sync;
+#     a change fires ai_project_status_changed (slug, name, old_status,
+#     new_status). Last-seen statuses survive restarts in
+#     /config/pyscript/project_status_state.json (runtime state, not shipped).
 #   - Optional LLM summary: auto_summary: true in frontmatter triggers
 #     pyscript.llm_task_call to generate summary from body
-#   - Test mode: mock data from ai_test_mode toggle
+#   - Test mode: log-only (no L2/sensor writes, no status events)
 #
 # Dependencies:
 #   - pyscript/memory.py (L2: memory_set, memory_search)
@@ -40,6 +50,8 @@ from shared_utils import build_result_entity_name
 #   - packages/ai_test_harness.yaml (test mode toggle)
 #
 # Deployed: 2026-03-11
+# Updated:  2026-12-06 — status-change event + state file, response-optional
+#           service, in-flight guard, dead _update_helper() removed
 # =============================================================================
 
 PROJECT_DIR = "/config/projects"
@@ -52,6 +64,11 @@ PROMOTABLE_STATUSES = {"active", "blocked"}
 # Priority sort order for hot context line
 PRIORITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 
+# Status tracking: last-seen statuses (slug -> status) persist here, and a
+# change between syncs fires STATUS_EVENT.
+STATUS_STATE_PATH = "/config/pyscript/project_status_state.json"
+STATUS_EVENT = "ai_project_status_changed"
+
 # ── Module-Level State ───────────────────────────────────────────────────────
 
 _promote_cache: dict[str, Any] = {}
@@ -60,6 +77,19 @@ _consecutive_failures: int = 0
 _FAILURE_NOTIFY_THRESHOLD: int = 3
 # Cache of auto-generated summaries keyed by slug → (body_hash, summary)
 _auto_summary_cache: dict[str, tuple] = {}
+
+# Status tracking. _status_state is slug -> status, or None while there is no
+# usable saved state. It is REPLACED, never mutated in place: a writer thread
+# may be serializing the previous dict.
+_status_state = None
+_status_loaded: bool = False
+_status_scan_seq: int = 0      # numbers each scan
+_status_applied_seq: int = 0   # newest scan whose statuses were applied
+_status_dirty: bool = False    # in-memory state not yet saved
+_status_writer_active: bool = False
+# Non-forced calls skip while a promotion runs (the 30-min cron and the
+# project_sync blueprint often fire in the same second).
+_promote_in_flight: int = 0
 
 
 # ── Entity Name Helpers (standard pattern) ───────────────────────────────────
@@ -240,19 +270,57 @@ def _build_summary_line(projects: list) -> str:
     return line
 
 
+@pyscript_compile  # noqa: F821
+def _diff_statuses(previous, current, names, carry) -> tuple:
+    """Compare last-seen project statuses with this scan.
+
+    previous: slug -> status from the last applied scan, or None when there is
+              no usable saved state (then this scan is only a baseline).
+    current:  slug -> status for files whose frontmatter parsed this scan.
+    names:    slug -> display name, for the event payload.
+    carry:    slugs whose file failed to read or parse, or is ambiguous; they
+              keep their previous status instead of looking deleted.
+    Returns (changes, new_state). New, deleted and renamed projects produce no
+    change. An empty scan keeps the previous state, so a folder caught
+    mid-write can't wipe it.
+    """
+    if previous is None:
+        return ([], dict(current))
+    if not current and not carry:
+        return ([], dict(previous))
+    new_state = dict(current)
+    for slug in carry:
+        if slug in previous and slug not in new_state:
+            new_state[slug] = previous[slug]
+    changes = []
+    for slug in sorted(current):
+        old = previous.get(slug)
+        if old is not None and old != current[slug]:
+            changes.append({
+                "slug": slug,
+                "name": names.get(slug, slug),
+                "old_status": old,
+                "new_status": current[slug],
+            })
+    return (changes, new_state)
+
+
 @pyscript_executor  # noqa: F821
 def _scan_project_files(directory: str) -> tuple:
     """Scan directory for .md files and return their contents.
 
     Runs via task.executor() — has access to open(), os.*, etc.
-    Returns (projects_raw, error_msg) where projects_raw is list of
-    (filename, content) tuples. error_msg is None on success.
+    Returns (projects_raw, error_msg, failed_fnames): projects_raw is a list
+    of (filename, content) tuples; error_msg is None on success; failed_fnames
+    lists .md files that could not be read (status tracking keeps their last
+    status instead of treating them as deleted).
     """
     projects_raw = []
+    failed = []
     try:
         if not os.path.isdir(directory):
             os.makedirs(directory, exist_ok=True)
-            return ([], None)
+            return ([], None, [])
 
         for fname in os.listdir(directory):
             if not fname.lower().endswith(".md"):
@@ -264,14 +332,12 @@ def _scan_project_files(directory: str) -> tuple:
                 with open(fpath, "r", encoding="utf-8") as f:
                     content = f.read()
                 projects_raw.append((fname, content))
-            except Exception as exc:
-                projects_raw.append(None)  # signal partial failure
+            except Exception:
+                failed.append(fname)  # partial failure: skip this file
     except Exception as exc:
-        return ([], str(exc))
+        return ([], str(exc), [])
 
-    # Filter out None entries (partial read failures)
-    projects_raw = [p for p in projects_raw if p is not None]
-    return (projects_raw, None)
+    return (projects_raw, None, failed)
 
 
 @pyscript_compile  # noqa: F821
@@ -281,6 +347,69 @@ def _simple_hash(text: str) -> str:
     for ch in text:
         h = (h * 31 + ord(ch)) & 0xFFFFFFFF
     return hex(h)
+
+
+@pyscript_executor  # noqa: F821
+def _read_status_state(path: str) -> tuple:
+    """Read the saved project statuses. Never raises.
+
+    Returns (statuses, note). statuses is a dict slug -> status, or None when
+    there is no usable saved state (missing, unreadable, corrupt or wrong
+    shape); note says why ("" when the file was read fine).
+    """
+    import json as _json
+    import os as _os
+
+    if not _os.path.exists(path):
+        return (None, "missing")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = _json.load(f)
+    except Exception as exc:
+        return (None, f"unreadable: {exc}")
+    statuses = data.get("statuses") if isinstance(data, dict) else None
+    if not isinstance(statuses, dict):
+        return (None, "wrong shape")
+    clean = {}
+    for slug, status in statuses.items():
+        if isinstance(slug, str) and isinstance(status, str):
+            clean[slug] = status
+    return (clean, "")
+
+
+@pyscript_executor  # noqa: F821
+def _write_status_state(path: str, statuses: dict, saved_at: str) -> str:
+    """Write the project statuses atomically. Never raises.
+
+    A unique temp file per write (two writers must never share one), fsync,
+    then os.replace. Returns "" on success or the error text.
+    """
+    import json as _json
+    import os as _os
+    import tempfile as _tempfile
+
+    tmp = None
+    try:
+        fd, tmp = _tempfile.mkstemp(
+            dir=_os.path.dirname(path) or ".",
+            prefix=".project_status_", suffix=".tmp",
+        )
+        with _os.fdopen(fd, "w", encoding="utf-8") as f:
+            _json.dump(
+                {"version": 1, "saved_at": saved_at, "statuses": statuses},
+                f, indent=1, sort_keys=True,
+            )
+            f.flush()
+            _os.fsync(f.fileno())
+        _os.replace(tmp, path)
+        return ""
+    except Exception as exc:
+        if tmp:
+            try:
+                _os.unlink(tmp)
+            except Exception:
+                pass
+        return str(exc) or exc.__class__.__name__
 
 
 # ── L2 Memory Helper ────────────────────────────────────────────────────────
@@ -342,20 +471,7 @@ async def _generate_llm_summary(slug: str, body: str) -> str:
     return ""
 
 
-# ── HA Helper Updates ────────────────────────────────────────────────────────
-
-async def _update_helper(entity_id: str, value: str) -> None:
-    """Update an input_text helper, truncating to 255 chars."""
-    try:
-        await service.call(  # noqa: F821
-            "input_text", "set_value",
-            entity_id=entity_id, value=str(value)[:255],
-        )
-    except Exception as exc:
-        log.warning(  # noqa: F821
-            f"project_promote: helper update failed {entity_id}: {exc}"
-        )
-
+# ── HA State Updates ─────────────────────────────────────────────────────────
 
 def _set_stale_flag(stale: bool) -> None:
     """Set or clear the project data stale flag."""
@@ -386,15 +502,76 @@ def _update_last_sync() -> None:
         log.warning(f"project_promote: last sync failed: {exc}")  # noqa: F821
 
 
+# ── Status Tracking ──────────────────────────────────────────────────────────
+
+async def _ensure_status_loaded() -> None:
+    """Load the saved project statuses once, lazily, from the first promote.
+
+    Not loaded in the startup handler: after a reload the service can run
+    before a startup-time read would finish. The flag is checked again after
+    the read, because another call may have loaded (and moved on) meanwhile.
+    """
+    global _status_state, _status_loaded
+    if _status_loaded:
+        return
+    try:
+        statuses, note = _read_status_state(STATUS_STATE_PATH)
+    except Exception as exc:  # executor not registered (AP-68): never fail the sync
+        statuses, note = None, f"read failed: {exc}"
+    if _status_loaded:
+        return
+    if statuses is None and note != "missing":
+        log.warning(  # noqa: F821
+            f"project_promote: saved project statuses unusable ({note}); "
+            f"this sync saves a new baseline and fires no status events"
+        )
+    _status_state = statuses
+    _status_loaded = True
+
+
+async def _persist_status_state() -> None:
+    """Save _status_state; one writer at a time, the newest state wins.
+
+    Marks the state unsaved first. If a write is already running, that
+    writer's loop picks the newest state up. A failed write keeps the
+    in-memory state marked unsaved, so the next promote retries.
+    """
+    global _status_dirty, _status_writer_active
+    _status_dirty = True
+    if _status_writer_active:
+        return
+    _status_writer_active = True
+    try:
+        while _status_dirty:
+            _status_dirty = False
+            try:
+                err = _write_status_state(
+                    STATUS_STATE_PATH, _status_state,
+                    datetime.now().isoformat(timespec="seconds"),
+                )
+            except Exception as exc:  # executor not registered (AP-68)
+                err = f"write failed: {exc}"
+            if err:
+                _status_dirty = True
+                log.warning(  # noqa: F821
+                    f"project_promote: project statuses not saved ({err}); "
+                    f"retrying on the next sync"
+                )
+                break
+    finally:
+        _status_writer_active = False
+
+
 # ── Core Promotion Logic ─────────────────────────────────────────────────────
 
 async def _promote_internal(test_mode: bool, force: bool) -> dict:
     """Core promotion logic.
 
     Scans project files, parses frontmatter, filters active/blocked,
-    writes L2 + L1.
+    writes L2 + L1, and fires status-change events.
     """
-    global _promote_cache
+    global _promote_cache, _consecutive_failures, _status_state
+    global _status_scan_seq, _status_applied_seq
 
     now = datetime.now()
     today_str = now.strftime("%Y-%m-%d")
@@ -433,12 +610,18 @@ async def _promote_internal(test_mode: bool, force: bool) -> dict:
     except (TypeError, ValueError, NameError):
         hot_limit = 5
 
+    # ── Status tracking: load saved statuses once, number this scan ──
+    await _ensure_status_loaded()
+    _status_scan_seq += 1
+    my_seq = _status_scan_seq
+
     # ── Scan project files (via task.executor — pyscript sandboxes open/os) ──
     scan_failed = False
     projects_raw = []
+    failed_fnames = []
 
     try:
-        projects_raw, scan_error = _scan_project_files(PROJECT_DIR)
+        projects_raw, scan_error, failed_fnames = _scan_project_files(PROJECT_DIR)
         if scan_error:
             scan_failed = True
             log.warning(  # noqa: F821
@@ -450,7 +633,6 @@ async def _promote_internal(test_mode: bool, force: bool) -> dict:
 
     # ── Handle scan failure ──
     if scan_failed:
-        global _consecutive_failures
         _consecutive_failures += 1
         _set_stale_flag(True)
         log.warning(  # noqa: F821
@@ -477,7 +659,6 @@ async def _promote_internal(test_mode: bool, force: bool) -> dict:
         }
 
     # ── Reset failure counter on success ──
-    global _consecutive_failures
     if _consecutive_failures > 0:
         _consecutive_failures = 0
         try:
@@ -491,10 +672,15 @@ async def _promote_internal(test_mode: bool, force: bool) -> dict:
     # ── Parse and filter ──
     promotable = []  # list of (meta, body, slug) for active/blocked projects
     all_parsed = []  # all projects regardless of status
+    status_now = {}     # slug -> status, files whose frontmatter parsed
+    status_names = {}   # slug -> display name, for status events
+    status_carry = []   # slugs that keep their previous status this scan
+    slug_counts = {}    # slug -> files mapping to it (Foo.md + foo.md)
 
     for fname, content in projects_raw:
         slug = _slug_from_filename(fname)
         meta, body = _parse_frontmatter(content)
+        fm_ok = bool(meta)  # before _slug is added: {} = no/unclosed frontmatter
         meta["_slug"] = slug
 
         # Derive name from first H1 or filename
@@ -514,6 +700,55 @@ async def _promote_internal(test_mode: bool, force: bool) -> dict:
 
         if status in PROMOTABLE_STATUSES:
             promotable.append((meta, body, slug))
+
+        # A file caught half-saved parses as frontmatter-less and would
+        # default to "active": keep its last status instead of comparing.
+        if fm_ok:
+            status_now[slug] = status
+            status_names[slug] = meta["name"]
+        else:
+            status_carry.append(slug)
+        slug_counts[slug] = slug_counts.get(slug, 0) + 1
+
+    # ── Status tracking: compare with the last applied scan ──
+    for fname in failed_fnames:
+        status_carry.append(_slug_from_filename(fname))
+    for slug in [s for s in slug_counts if slug_counts[s] > 1]:
+        status_now.pop(slug, None)  # ambiguous slug: keep its last status
+        status_carry.append(slug)
+
+    status_changes = []
+    try:
+        if my_seq > _status_applied_seq:
+            changes, new_state = _diff_statuses(
+                _status_state, status_now, status_names, status_carry
+            )
+            status_changes = changes
+            if test_mode:
+                for c in changes:
+                    log.info(  # noqa: F821
+                        f"project_promote [TEST]: WOULD fire {STATUS_EVENT}: {c}"
+                    )
+            else:
+                # No await from the check above until the state is swapped,
+                # so two overlapping syncs can't both fire the same change.
+                need_save = new_state != _status_state or _status_dirty
+                _status_state = new_state
+                _status_applied_seq = my_seq
+                for c in changes:
+                    event.fire(  # noqa: F821
+                        STATUS_EVENT,
+                        slug=c["slug"], name=c["name"],
+                        old_status=c["old_status"], new_status=c["new_status"],
+                    )
+                    log.info(  # noqa: F821
+                        f"project_promote: status change {c['name']}: "
+                        f"{c['old_status']} -> {c['new_status']}"
+                    )
+                if need_save:
+                    await _persist_status_state()
+    except Exception as exc:
+        log.warning(f"project_promote: status tracking failed: {exc}")  # noqa: F821
 
     # ── Sort by priority ──
     promotable.sort(
@@ -624,12 +859,13 @@ async def _promote_internal(test_mode: bool, force: bool) -> dict:
         "scan_failed": False,
         "stale": False,
         "test_mode": test_mode,
+        "status_changes": status_changes,
     }
 
 
 # ── Services ─────────────────────────────────────────────────────────────────
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def project_promote_now(force: bool = False):
     """
     yaml
@@ -637,9 +873,11 @@ async def project_promote_now(force: bool = False):
     description: >-
       Promote project data from /config/projects/*.md files to L2 memory.
       Reads markdown files with YAML frontmatter, filters active/blocked
-      projects, writes to L2 memory and updates L1 input_text helpers for
-      hot context injection. Use force=true for on-demand refresh bypassing
-      cache.
+      projects, writes to L2 memory and updates the L1 sensors for hot
+      context injection, and fires ai_project_status_changed when a
+      project's status changed since the last sync. Use force=true for an
+      on-demand refresh that bypasses the cache and the kill switch.
+      Returns a result when the caller asks for a response.
     fields:
       force:
         name: Force
@@ -648,10 +886,22 @@ async def project_promote_now(force: bool = False):
         selector:
           boolean:
     """
+    global _promote_in_flight
     t_start = time.monotonic()
     test_mode = _check_test_mode()
+    forced = bool(force)
 
-    result = await _promote_internal(test_mode, bool(force))
+    if _promote_in_flight > 0 and not forced:
+        result = {
+            "status": "ok", "op": "promote",
+            "skipped": True, "reason": "in_flight",
+        }
+    else:
+        _promote_in_flight += 1
+        try:
+            result = await _promote_internal(test_mode, forced)
+        finally:
+            _promote_in_flight -= 1
 
     elapsed = round((time.monotonic() - t_start) * 1000, 1)
     result["elapsed_ms"] = elapsed

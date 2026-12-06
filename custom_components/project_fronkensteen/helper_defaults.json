@@ -24,6 +24,7 @@
  "input_boolean.ai_notifications_master_enabled": true,
  "input_boolean.ai_pre_light_enabled": true,
  "input_boolean.ai_privacy_gate_enabled": true,
+ "input_boolean.ai_project_tracking_enabled": true,
  "input_boolean.ai_radio_klara_enabled": true,
  "input_boolean.ai_reactive_banter_enabled": true,
  "input_boolean.ai_system_recovery_enabled": true,

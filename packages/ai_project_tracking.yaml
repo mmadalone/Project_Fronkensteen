@@ -3,19 +3,30 @@
 # ======================================================================
 # Status: Active
 # Deployed: 2026-03-11
+# Updated:  2026-12-06 — helper list corrected (runtime values are sensors
+#           since the March migration), Sync Now button, status event
 # Source of truth: /config/projects/*.md (YAML frontmatter + markdown body)
 # Engine: pyscript/project_promote.py (reads files, promotes to L2 + L1)
 #
-# Pyscript sensor: sensor.ai_project_promotion_status  (pyscript/project_promote.py)
-#   States: ok, error, idle
-#   Key attributes: last sync result, project counts by status
+# Pyscript sensors (state.set by pyscript/project_promote.py):
+#   - sensor.ai_project_promotion_status  last sync result (ok/test/idle) +
+#     counts, hot_line, summary, status_changes
+#   - sensor.ai_project_hot_context_line  top projects (full_text attribute)
+#   - sensor.ai_active_projects_summary   counts + high-priority names
+#   - sensor.ai_project_data_stale        on after a failed folder scan
+#   - sensor.ai_project_last_sync         timestamp of the last sync
 #
-# Helpers: Consolidated into helpers_input_*.yaml
-#   - helpers_input_boolean.yaml: ai_project_tracking_enabled, ai_project_data_stale
-#   - helpers_input_text.yaml:    ai_project_last_sync, ai_project_hot_context_line
-#   - helpers_input_number.yaml:  ai_project_hot_context_limit
+# Event: ai_project_status_changed (slug, name, old_status, new_status) when a
+#   project's status changed since the last sync; last-seen statuses persist
+#   in /config/pyscript/project_status_state.json (runtime state).
+#
+# Helpers (user config only):
+#   - helpers_input_boolean.yaml: ai_project_tracking_enabled (kill switch)
+#   - helpers_input_button.yaml:  ai_project_sync_now (sync now, forced)
+#   - packages/ai_dev_helpers.yaml: ai_project_hot_context_limit
 #
 # Dependencies:
-#   - Blueprints: project_sync.yaml
+#   - Blueprints: project_sync.yaml (schedule, Sync Now, notifications)
 #   - Context: ai_context_hot.yaml (reads ai_project_hot_context_line for L1 injection)
+#   - Briefing: proactive_briefing.py _section_projects()
 # ======================================================================

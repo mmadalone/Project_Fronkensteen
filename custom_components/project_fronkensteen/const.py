@@ -177,7 +177,7 @@ BLUEPRINT_AUTOMATION_FILES = {
     "mass_llm_enhanced_assist_blueprint_en.yaml": "core",
     "meal_detection.yaml": "core",
     "phone_charge_reminder.yaml": "core",
-    "project_sync.yaml": "core",
+    "project_sync.yaml": "creative",  # ships with its engine (project_promote.py)
     "scene_preference_apply.yaml": "core",
     "smart-bathroom.yaml": "core",
     "speaker_volume_sync.yaml": "core",

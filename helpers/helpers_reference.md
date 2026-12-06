@@ -745,11 +745,12 @@ Learns lighting preferences and applies circadian rhythms.
 
 ## 38. Project Tracking
 
-Tracks project status from external project management tools.
+Feeds the voice agents the status of your projects, read from markdown files in `/config/projects/*.md` by `pyscript/project_promote.py` (see the project_sync blueprint).
 
 | Entity ID | Type | Tier | Purpose | Default |
 |-----------|------|------|---------|---------|
 | `input_boolean.ai_project_tracking_enabled` | boolean | E | Master kill switch. | ON |
+| `input_button.ai_project_sync_now` | button | E | Sync project files now (project_sync manual trigger; forced: skips the 5-minute cache and the kill switch). | — |
 | `input_number.ai_project_hot_context_limit` | number | D | Max active projects to inject into hot context. | 5 |
 
 ---

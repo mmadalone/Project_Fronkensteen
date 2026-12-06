@@ -1,20 +1,36 @@
 # =============================================================================
-# Project Sync Blueprint — Orchestrates project_promote.py
+# Project Sync Blueprint (v2) — Orchestrates project_promote.py
 # =============================================================================
-# Periodic sync of /config/projects/*.md → L2 memory → L1 helpers → hot context
+# Periodic sync of /config/projects/*.md → L2 memory → L1 sensors → hot context
 # Thin orchestration wrapper — all logic lives in pyscript/project_promote.py
 #
-# Instance: automation.ai_project_sync
+# Instance (this install): automation.project_sync
 #
 # Deployed: 2026-03-11
+# Updated:  2026-12-06 — v2: every-N-minutes schedule, Sync Now button,
+#           status-change notifications, stale notice cleared on recovery,
+#           unused folder input removed
 # =============================================================================
 
 blueprint:
-  name: "AI Project Sync"
+  name: "AI Project Sync (v2)"
   description: >
-    Periodically syncs project files from /config/projects/ into L2 memory
-    and L1 helpers for voice agent awareness. Fires persistent notifications
-    on sync failure or project status changes.
+    ![Image](https://raw.githubusercontent.com/mmadalone/Project_Fronkensteen/main/images/header/project_sync-header.jpeg)
+
+    # AI Project Sync
+
+    Keeps the voice agents' project awareness fresh. Asks the project engine
+    (pyscript/project_promote.py) to read /config/projects/*.md into L2
+    memory and the hot-context sensors on a schedule, at startup and when
+    you press Sync Now. Posts a notification when a sync fails, clears it
+    once syncing works again, and can tell you when a project's status
+    changes.
+
+    ### Recent changes
+
+    - **v2:** Every-N-minutes schedule, Sync Now button, status-change alerts,
+      stale notice cleared on recovery, unused folder setting removed
+    - **v1:** Initial blueprint
   domain: automation
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/project_sync.yaml
   author: madalone
@@ -28,7 +44,7 @@ blueprint:
     core:
       name: "① Core"
       icon: mdi:folder-sync-outline
-      description: Enable/disable sync and set the schedule.
+      description: Enable/disable sync, the schedule and the manual trigger.
       collapsed: false
       input:
         enable:
@@ -38,51 +54,59 @@ blueprint:
           selector:
             boolean:
 
-        sync_interval_minutes:
-          name: Sync interval (minutes)
+        sync_interval:
+          name: Sync interval
           description: >
-            How often to sync project files. The pyscript engine has a 5-min
-            cache, so values under 5 are effectively 5.
-          default: 30
+            How often this automation asks the engine to sync. The engine
+            also syncs every 30 minutes on its own, so only intervals shorter
+            than 30 minutes add anything. The engine skips a scheduled sync
+            that arrives while another one is running or within 5 minutes of
+            the last one.
+          default: "/30"
           selector:
-            number:
-              min: 5
-              max: 1440
-              step: 5
-              unit_of_measurement: min
+            select:
+              options:
+                - label: "Every 5 minutes"
+                  value: "/5"
+                - label: "Every 10 minutes"
+                  value: "/10"
+                - label: "Every 15 minutes"
+                  value: "/15"
+                - label: "Every 20 minutes"
+                  value: "/20"
+                - label: "Every 30 minutes (same as the engine's own schedule)"
+                  value: "/30"
 
         manual_trigger:
           name: Manual trigger
           description: >
-            Input boolean to trigger an immediate sync. Turns itself off after.
-          default: input_boolean.ai_project_data_stale
+            Press this button to sync right away. A manual sync is forced: it
+            skips the engine's 5-minute cache and runs even when project
+            tracking is switched off. An on/off helper works too: switch it
+            on, and it turns itself back off after the sync.
+          default: input_button.ai_project_sync_now
           selector:
             entity:
-              domain: input_boolean
+              filter:
+                - domain:
+                    - input_button
+                    - input_boolean
 
     # ===========================================================================
-    # ② Notifications & Paths
+    # ② Notifications
     # ===========================================================================
-    notifications_paths:
-      name: "② Notifications & Paths"
+    notifications:
+      name: "② Notifications"
       icon: mdi:bell-cog-outline
-      description: Project directory location and notification preferences.
+      description: Which persistent notifications this automation posts.
       collapsed: true
       input:
-        project_directory:
-          name: Project directory
-          description: >
-            Path to the directory containing project .md files.
-            Default: /config/projects
-          default: "/config/projects"
-          selector:
-            text:
-              multiline: false
-
         notify_on_stale:
           name: Notify on stale
           description: >
-            Send a persistent notification when project sync fails.
+            Post a persistent notification when a sync fails because the
+            project folder couldn't be read. It is cleared automatically
+            after the next successful sync.
           default: true
           selector:
             boolean:
@@ -90,92 +114,157 @@ blueprint:
         notify_on_status_change:
           name: Notify on status change
           description: >
-            Send a notification when a project changes status (e.g. active → blocked).
+            Post a persistent notification when a project's status changes
+            between syncs (for example active → blocked), one per project.
+            The engine reports changes with the ai_project_status_changed
+            event. New, deleted and renamed project files aren't reported.
           default: false
           selector:
             boolean:
 
-mode: single
-max_exceeded: silent
+# queued, not single: the engine fires ai_project_status_changed DURING this
+# automation's own promote call, and single would drop that event. max 25 so a
+# sync with many status changes can't lose notifications.
+mode: queued
+max: 25
+max_exceeded: warning
 
 variables:
   v_enable: !input enable
-  v_sync_interval: !input sync_interval_minutes
   v_notify_stale: !input notify_on_stale
   v_notify_status: !input notify_on_status_change
-  v_manual_trigger: !input manual_trigger
+  v_manual: !input manual_trigger
+  v_manual_bool: "{{ (v_manual | string).startswith('input_boolean.') }}"
 
 triggers:
-  # ── 1. Periodic sync (every N minutes) ──
+  # ── 1. Periodic sync ("/N" = every N minutes, counted from the clock) ──
   - id: periodic
     trigger: time_pattern
-    minutes: !input sync_interval_minutes
+    minutes: !input sync_interval
 
-  # ── 2. Manual trigger ──
+  # ── 2. Manual trigger: a button press, or an on/off helper turning on ──
+  # A never-pressed button is "unknown", so its first press comes FROM
+  # unknown; only "unavailable" (a helper coming back after a reload) is
+  # excluded as a from-state.
   - id: manual
     trigger: state
     entity_id: !input manual_trigger
-    to: "on"
+    not_from:
+      - unavailable
+    not_to:
+      - unknown
+      - unavailable
 
-  # ── 3. Startup (fires after all integrations finish setup so pyscript
-  # services are guaranteed registered) ──
+  # ── 3. Startup (fires after all integrations finish setup) ──
   - id: startup
     trigger: event
     event_type: homeassistant_started
 
+  # ── 4. A project's status changed (fired by project_promote.py) ──
+  - id: status_change
+    trigger: event
+    event_type: ai_project_status_changed
+
 conditions:
-  - condition: template
-    value_template: "{{ v_enable }}"
+  # Every filter lives in this one condition, so filtered runs never take a
+  # queue slot. trigger.to_state is only read for the manual trigger.
+  - alias: "Enabled, a real manual trigger, and status notices wanted"
+    condition: template
+    value_template: >-
+      {{ v_enable
+         and (trigger.id != 'manual' or not v_manual_bool
+              or (trigger.to_state.state | default('')) == 'on')
+         and (trigger.id != 'status_change' or v_notify_status) }}
 
 actions:
-  # ── Step 0: startup readiness guard ────────────────────────────────
-  # The `homeassistant`/start trigger fires BEFORE pyscript has registered its
-  # services (~40 modules, 30-60s). state_bridge seeds sensor.ai_last_satellite
-  # as part of its own pyscript startup, so waiting for it to leave
-  # unknown/unavailable is a direct readiness signal. Passes instantly on every
-  # non-startup trigger, so it is inert the rest of the time.
-  - alias: "0 · Startup — wait for pyscript to be ready"
-    if:
-      - condition: trigger
-        id: startup
-    then:
-      - alias: "Wait for state_bridge seed (pyscript ready)"
-        wait_template: >-
-          {{ states('sensor.ai_last_satellite') not in ['unknown', 'unavailable'] }}
-        timeout: "00:03:00"
-        continue_on_timeout: true
-  # ── Step 1: Call pyscript engine ──
-  - alias: "Sync project files to L2 memory and L1 helpers"
-    action: pyscript.project_promote_now
-    data:
-      force: "{{ trigger.id == 'manual' }}"
-    response_variable: promote_result
-
-  # ── Step 2: Turn off manual trigger if it was used ──
-  - alias: "Step 2: Turn off manual trigger if it was used"
+  - alias: "Status change, or a sync?"
     if:
       - condition: template
-        value_template: "{{ trigger.id == 'manual' }}"
+        value_template: "{{ trigger.id == 'status_change' }}"
     then:
-      - alias: "Reset manual trigger boolean after sync"
-        action: input_boolean.turn_off
-        target:
-          entity_id: !input manual_trigger
-
-  # ── Step 3: Stale notification ──
-  - alias: "Step 3: Stale notification"
-    if:
-      - condition: template
-        value_template: >-
-          {{ v_notify_stale and promote_result is defined
-             and promote_result.get('stale', false) }}
-    then:
-      - alias: "Notify about stale project sync failure"
+      - alias: "Notify about the project's status change"
         action: persistent_notification.create
         data:
-          title: "Project Sync: Data Stale"
+          title: "Project status changed"
           message: >-
-            Project file sync failed. Check that /config/projects/ is
-            accessible. Consecutive failures:
-            {{ promote_result.get('consecutive_failures', '?') }}
-          notification_id: ai_project_sync_stale
+            {{ trigger.event.data.name | default('A project') }}:
+            {{ trigger.event.data.old_status | default('?') }} →
+            {{ trigger.event.data.new_status | default('?') }}
+          notification_id: >-
+            ai_project_status_{{ trigger.event.data.slug | default('unknown') | slugify }}
+    else:
+      # ── Step 0: startup readiness guard ──────────────────────────────
+      # homeassistant_started also starts pyscript's own module load (~40
+      # modules, 30-60 s), so its services may not exist yet when this
+      # fires. state_bridge seeds sensor.ai_last_satellite during its own
+      # startup, so waiting for it to leave unknown/unavailable is a direct
+      # readiness signal. Passes instantly on every non-startup trigger.
+      - alias: "0 · Startup — wait for pyscript to be ready"
+        if:
+          - condition: trigger
+            id: startup
+        then:
+          - alias: "Wait for state_bridge seed (pyscript ready)"
+            wait_template: >-
+              {{ states('sensor.ai_last_satellite') not in ['unknown', 'unavailable'] }}
+            timeout: "00:03:00"
+            continue_on_timeout: true
+
+      # ── Step 1: call the engine ──────────────────────────────────────
+      # continue_on_error: a failed call must not stop the reset below.
+      - alias: "1 · Sync project files to L2 memory and the hot-context sensors"
+        action: pyscript.project_promote_now
+        continue_on_error: true
+        data:
+          force: "{{ trigger.id == 'manual' }}"
+        response_variable: promote_result
+
+      # ── Step 2: turn an on/off manual trigger back off ───────────────
+      - alias: "2 · Reset an on/off manual trigger, whatever the result"
+        if:
+          - condition: template
+            value_template: "{{ trigger.id == 'manual' and v_manual_bool }}"
+        then:
+          - alias: "Turn the on/off helper back off"
+            action: input_boolean.turn_off
+            continue_on_error: true
+            target:
+              entity_id: !input manual_trigger
+
+      # ── Read the result as scalars (no whole-dict round trip, AP-84) ──
+      - alias: "Read the sync result safely"
+        variables:
+          r_ok: "{{ promote_result is defined and promote_result is mapping }}"
+          r_stale: "{{ r_ok and (promote_result.get('stale', false) | bool) }}"
+          r_clean: >-
+            {{ r_ok and promote_result.get('status') == 'ok'
+               and not promote_result.get('skipped', false)
+               and not promote_result.get('stale', false)
+               and not promote_result.get('test_mode', false) }}
+          r_failures: "{{ promote_result.get('consecutive_failures', '?') if r_ok else '?' }}"
+
+      # ── Step 3: stale notification ───────────────────────────────────
+      - alias: "3 · Notify when the project folder couldn't be read"
+        if:
+          - condition: template
+            value_template: "{{ v_notify_stale and r_stale }}"
+        then:
+          - alias: "Post the stale-data notification"
+            action: persistent_notification.create
+            data:
+              title: "Project Sync: Data Stale"
+              message: >-
+                Project file sync failed. Check that /config/projects/ is
+                accessible. Consecutive failures: {{ r_failures }}
+              notification_id: ai_project_sync_stale
+
+      # ── Step 4: clear the stale notification once a sync works ───────
+      - alias: "4 · Clear the stale notification after a clean sync"
+        if:
+          - condition: template
+            value_template: "{{ r_clean }}"
+        then:
+          - alias: "Dismiss the stale-data notification"
+            action: persistent_notification.dismiss
+            data:
+              notification_id: ai_project_sync_stale

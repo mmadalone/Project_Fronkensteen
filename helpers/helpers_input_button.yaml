@@ -35,3 +35,12 @@ ai_dispatcher_apply_config:
 ai_weather_forecast_rebuild:
   name: "AI weather forecast rebuild"
   icon: mdi:refresh
+
+# ═══════════════════════════════════════════════════════════════════
+# ai_project_tracking — Project Tracking
+# ═══════════════════════════════════════════════════════════════════
+# Press to sync /config/projects/*.md now (project_sync blueprint,
+# manual trigger; bypasses the engine's 5-min cache and kill switch).
+ai_project_sync_now:
+  name: "AI Project Sync - Sync Now"
+  icon: mdi:folder-sync
