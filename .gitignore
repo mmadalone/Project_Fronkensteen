@@ -29,6 +29,8 @@ pyscript/entity_config.yaml
 *.bak
 *.bak.*
 .smbdelete*
+# Git Bash (MSYS) crash dumps on the Windows dev PC
+*.stackdump
 /style-guide/_reference
 /archive
 *.2026-03-19
