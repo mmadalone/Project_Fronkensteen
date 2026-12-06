@@ -1227,6 +1227,7 @@ async def focus_guard_snooze(minutes=30):
             value=f"Snoozed for {mins} minutes at {now_str}",
             scope="system",
             tags="focus,snooze,pattern",
+            force_new=True,
         )
         await mem_call
     except Exception:

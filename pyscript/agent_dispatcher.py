@@ -1628,6 +1628,7 @@ async def dispatcher_add_keyword():
         scope="household",
         expiration_days=0,
         tags=f"dispatch keywords {agent}",
+        force_new=True,
     )
     await result
 
@@ -1677,6 +1678,7 @@ async def dispatcher_remove_keyword():
         scope="household",
         expiration_days=0,
         tags=f"dispatch keywords {agent}",
+        force_new=True,
     )
     await result
 
@@ -1718,6 +1720,7 @@ async def dispatcher_clear_auto_keywords():
         scope="household",
         expiration_days=0,
         tags=f"dispatch keywords {agent}",
+        force_new=True,
     )
     await result
 

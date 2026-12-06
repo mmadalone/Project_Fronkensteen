@@ -531,12 +531,14 @@ async def _vision_extract_schedule(image_bytes, station_name, model):
         "Return ONLY the JSON object, no preamble or trailing prose."
     )
 
-    # 8000 tokens fits a typical 93-show, 7-day schedule with verbose
-    # descriptions. 4000 was empirically too tight (truncated mid-Friday
-    # on Radio Klara's schedule).
+    # The JSON answer for a 93-show week is ~6000 tokens, but current
+    # Gemini flash models reason first, and on OpenRouter the reasoning
+    # counts against max_tokens: measured 2026-12-06 with
+    # ~google/gemini-flash-latest, 14k-25k completion tokens per run.
+    # At 8000, all three reasoning-model test runs were cut off.
     payload = {
         "model": model,
-        "max_tokens": 8000,
+        "max_tokens": 48000,
         "temperature": 0.1,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -556,7 +558,8 @@ async def _vision_extract_schedule(image_bytes, station_name, model):
 
     try:
         from aiohttp import ClientSession, ClientTimeout
-        ct = ClientTimeout(total=120)
+        # Reasoning models took 89-158 s on the 2026 grid (2026-12-06).
+        ct = ClientTimeout(total=300)
         session = ClientSession(timeout=ct)
         try:
             resp = await session.post(

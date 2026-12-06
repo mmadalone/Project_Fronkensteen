@@ -49,6 +49,7 @@
  "input_number.ai_calendar_failure_threshold": 3,
  "input_number.ai_calendar_promote_ttl": 300,
  "input_number.ai_conversation_history_retention_days": 7,
+ "input_number.ai_conversation_session_gap_minutes": 15,
  "input_number.ai_cost_per_1k_llm_tokens": 0.001,
  "input_number.ai_cost_per_1k_tts_chars": 0.3,
  "input_number.ai_cost_per_music_generation": 0.02,
@@ -162,7 +163,7 @@
  "input_text.ai_embedding_api_url": "https://openrouter.ai/api/v1",
  "input_text.ai_embedding_model": "text-embedding-3-small",
  "input_text.ai_memory_archive_protection_tags": "important remember pinned permanent",
- "input_text.ai_radio_klara_vision_model": "google/gemini-2.5-flash",
+ "input_text.ai_radio_klara_vision_model": "~google/gemini-flash-latest",
  "input_text.ai_schedule_day_overrides": "{}",
  "input_text.ai_work_calendar_keywords": "standup,sprint,meeting,client,1:1,work,office,scrum,daily"
 }

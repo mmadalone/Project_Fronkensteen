@@ -1508,6 +1508,8 @@ views:
         name: L2 History Enabled
       - entity: input_number.ai_conversation_history_retention_days
         name: History Retention (days)
+      - entity: input_number.ai_conversation_session_gap_minutes
+        name: Session Gap (summarize after)
       - entity: input_datetime.ai_conversation_summarizer_batch_time
         name: Summarizer Batch Time
       - entity: sensor.ai_conversation_sensor_config
@@ -2860,6 +2862,12 @@ views:
         name: Max Chars per Entry
       - entity: sensor.ai_memory_context
         name: Context Status
+      - entity: sensor.ai_session_memory
+        name: Session Memory Status
+      - entity: input_select.ai_session_memory_when_unsure
+        name: When Unsure Who Is Speaking
+      - entity: input_text.ai_session_memory_assume_person
+        name: Assume Person (blank = primary user)
     - type: markdown
       content: '### Memory Archive & Lifecycle
 

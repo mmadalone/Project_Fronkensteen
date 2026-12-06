@@ -44,6 +44,8 @@ _speaker_map = {}  # satellite_entity → media_player_entity (ESP speaker)
 _restore_tasks = {}  # satellite_entity → asyncio.Future
 _restore_info = {}   # satellite_entity → (pipeline_select, restore_target)
 _handoff_lock = threading.Lock()
+_conv_reset_triggers = []  # @state_trigger refs, one per satellite assistant select
+_conv_reset_unsupported_logged = False
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -857,6 +859,128 @@ async def voice_handoff_clear_restore(satellite: str = ""):
 #     await voice_handoff(target=target, greeting=not is_self)
 
 
+# ── New conversation when a satellite's assistant changes ────────────────────
+#
+# WORKAROUND (2026-12-06) — touches a PRIVATE attribute of HA's satellite entity.
+# When an agent's reply asks a follow-up (continue_conversation), HA 2026.12
+# stores that agent under the conversation ID (assist_pipeline
+# default_pipeline.py prepare_recognize_intent), and the next turn with that ID
+# goes to it whatever the satellite's pipeline says. The satellite entity keeps
+# its own conversation ID (assist_satellite entity.py `_conversation_id`) for
+# every wake-word turn until the chat session expires (5 min idle,
+# helpers/chat_session.py). So after ANY assistant change (handoff, restore,
+# era reset, budget fallback, UI) a wake within those minutes reached the
+# previous agent: Portuondo's words in Quark's voice, 2026-12-05 21:44.
+# HA has no public way to start a new conversation on a satellite
+# (start_conversation does, but opens the mic), and the ESP's own conversation
+# ID is ignored by HA. So: when the assistant select changes, forget the
+# conversation that was current at that moment. EOC keeps its own history per
+# device, so agents don't lose context. Feature-checked: if HA's internals
+# change, this logs one warning and does nothing.
+
+@pyscript_compile  # noqa: F821
+def _satellite_conversation_id(hass_obj, satellite: str):
+    """Native: the satellite entity's HA conversation ID (None if none).
+
+    Returns "__unsupported__" if the component, entity or private attribute
+    is missing (HA internals changed).
+    """
+    try:
+        from homeassistant.components.assist_satellite.const import DATA_COMPONENT
+        comp = hass_obj.data.get(DATA_COMPONENT)
+        ent = comp.get_entity(satellite) if comp is not None else None
+        if ent is None or not hasattr(ent, "_conversation_id"):
+            return "__unsupported__"
+        return ent._conversation_id
+    except Exception:
+        return "__unsupported__"
+
+
+@pyscript_compile  # noqa: F821
+def _satellite_forget_conversation(hass_obj, satellite: str, expected) -> bool:
+    """Native: drop the satellite's conversation ID, only if it is still `expected`.
+
+    A newer ID (start_conversation already created one, e.g. the handoff
+    greeting) is left alone.
+    """
+    try:
+        from homeassistant.components.assist_satellite.const import DATA_COMPONENT
+        comp = hass_obj.data.get(DATA_COMPONENT)
+        ent = comp.get_entity(satellite) if comp is not None else None
+        if (
+            ent is None
+            or not expected
+            or getattr(ent, "_conversation_id", None) != expected
+        ):
+            return False
+        ent._conversation_id = None
+        return True
+    except Exception:
+        return False
+
+
+async def _on_assistant_changed(select_entity: str, old, new):
+    """Start a new HA conversation on the satellite whose assistant changed."""
+    global _conv_reset_unsupported_logged
+    bad = (None, "", "unknown", "unavailable")
+    if old in bad or new in bad or old == new:
+        return
+    satellite = ""
+    for sat, sel in _select_map.items():
+        if sel == select_entity:
+            satellite = sat
+            break
+    if not satellite:
+        return
+    conv = _satellite_conversation_id(hass, satellite)  # noqa: F821
+    if conv == "__unsupported__":
+        if not _conv_reset_unsupported_logged:
+            _conv_reset_unsupported_logged = True
+            log.warning(  # noqa: F821
+                "voice_handoff: cannot read the satellite conversation (HA "
+                "internals changed?) — new-conversation-on-assistant-change disabled"
+            )
+        return
+    if not conv:
+        return
+    # Let a turn already in progress finish with its own conversation
+    for _ in range(240):
+        try:
+            sat_state = state.get(satellite)  # noqa: F821
+        except NameError:
+            sat_state = None
+        if sat_state in ("idle", "unavailable", None):
+            break
+        await asyncio.sleep(0.5)
+    if _satellite_forget_conversation(hass, satellite, conv):  # noqa: F821
+        log.info(  # noqa: F821
+            f"voice_handoff: {satellite} assistant {old} → {new} — new "
+            f"conversation (follow-ups no longer go to the previous agent)"
+        )
+
+
+def _conv_reset_trigger_factory(select_entity: str):
+    """Create the @state_trigger for one satellite's assistant select."""
+    @state_trigger(select_entity, state_check_now=False)  # noqa: F821
+    async def _trig(var_name=None, value=None, old_value=None):
+        await _on_assistant_changed(var_name, old_value, value)
+    return _trig
+
+
+def _register_conversation_reset_triggers():
+    """(Re)build the assistant-change triggers from _select_map."""
+    global _conv_reset_triggers
+    triggers = []
+    for sat, sel in _select_map.items():
+        if sat and sel:
+            triggers.append(_conv_reset_trigger_factory(sel))
+    _conv_reset_triggers = triggers
+    log.info(  # noqa: F821
+        f"voice_handoff: registered {len(triggers)} conversation-reset "
+        f"trigger(s): {sorted(_select_map.values())}"
+    )
+
+
 # ── Startup ──────────────────────────────────────────────────────────────────
 
 async def _run_discovery():
@@ -877,6 +1001,7 @@ async def _run_discovery():
         f"voice_handoff.py — discovered "
         f"{len(_select_map)} satellites: {list(_select_map.keys())}"
     )
+    _register_conversation_reset_triggers()
 
 
 @time_trigger("startup")  # noqa: F821

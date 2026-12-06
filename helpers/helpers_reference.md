@@ -54,7 +54,7 @@ Complete reference for all Project Fronkensteen helpers, organized by feature.
 39. [Entity History](#39-entity-history)
 40. [Contact History](#40-contact-history)
 41. [Entropy Correlation](#41-entropy-correlation)
-42. [Conversation Sensor](#42-conversation-sensor)
+42. [Conversation Sensor & Session Memory](#42-conversation-sensor--session-memory)
 43. [Phone Call Detection](#43-phone-call-detection)
 44. [Alexa Integration](#44-alexa-integration)
 45. [Test Harness](#45-test-harness)
@@ -72,7 +72,7 @@ Complete reference for all Project Fronkensteen helpers, organized by feature.
 | `input_text.ai_context_user_name` | text | U [config] | Primary user's display name. Household-level (not per-person). | — |
 | `input_text.ai_context_user_name_spoken` | text | U [config] | How TTS should pronounce the primary user's name. | — |
 | `input_text.ai_context_user_languages` | text | U [config] | Languages the primary user speaks, comma-separated. | — |
-| `input_text.ai_context_household` | text | U [config] | Household members description (e.g., `Miquel, Jessica (partner)`). | — |
+| `input_text.ai_context_household` | text | U [config] | Household members description (e.g., `Alex, Sam (partner)`). | — |
 | `input_text.ai_context_pets` | text | U [config] | Pets in the household, or `none`. | — |
 | `input_datetime.ai_time_placeholder` | datetime | E | Placeholder time entity for blueprint inputs that require a time trigger. Satisfies HA validation; preference toggles gate actual firing. **Do not delete.** | — |
 
@@ -785,13 +785,18 @@ Correlates entropy patterns across different data sources.
 
 ---
 
-## 42. Conversation Sensor
+## 42. Conversation Sensor & Session Memory
 
-Tracks conversation metrics (frequency, duration, topics).
+Saves each conversation turn privately for the person the conversation belongs to, summarizes each session soon after it ends, and lets every agent recall its own past sessions with that person (`sensor.ai_session_memory`). See the [memory README](../readme/pyscript/memory-readme.md#session-memory-agents-recalling-their-own-past-conversations).
 
 | Entity ID | Type | Tier | Purpose | Default |
 |-----------|------|------|---------|---------|
-| `input_boolean.ai_conversation_sensor_enabled` | boolean | E | Master kill switch. | ON |
+| `input_boolean.ai_conversation_sensor_enabled` | boolean | E | Master kill switch for saving conversations. | ON |
+| `input_select.ai_session_memory_when_unsure` | select | E [config] | What to do when the house can't tell who is speaking (several people home, or nobody detected): `Don't save or recall`, `Save and recall for everyone home`, or `Assume one person`. With one person home, the conversation is always theirs. | Don't save or recall |
+| `input_text.ai_session_memory_assume_person` | text | E [config] | Person slug used by `Assume one person`. Blank = `input_text.ai_primary_user`. | (blank) |
+| `input_number.ai_conversation_session_gap_minutes` | number | D | Quiet time after which a conversation counts as finished and gets its own summary. | 15 |
+
+Recall uses the existing `input_boolean.ai_memory_context_enabled` (off = no recall) and `input_number.ai_memory_context_summary_limit` (sessions recalled per agent).
 
 ---
 

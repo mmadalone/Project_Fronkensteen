@@ -10,7 +10,12 @@ Blueprint: conversation_summarizer.yaml
 import time as _time
 from typing import Any
 
-from shared_utils import build_result_entity_name
+from shared_utils import (
+    build_result_entity_name,
+    get_person_slugs,
+    normalize_owner,
+    session_people,
+)
 
 # =============================================================================
 # Conversation Sensor — Event-driven response capture + L2 history
@@ -29,7 +34,7 @@ from shared_utils import build_result_entity_name
 #   sensor.ai_conversation_sensor_status — module status / counters
 #
 # Dependencies:
-#   - pyscript/memory.py (L2: memory_set, memory_search, memory_forget)
+#   - pyscript/memory.py (L2: memory_set, memory_search, memory_forget, memory_retag)
 #   - pyscript/common_utilities.py (llm_task_call)
 #   - packages/ai_conversation_sensor.yaml (helpers)
 # =============================================================================
@@ -38,6 +43,9 @@ _MODULE = "conversation_sensor"
 _RESULT_ENTITY = f"sensor.ai_{_MODULE}_status"
 _BANTER_SENSOR = "sensor.ai_last_conversation_response"
 _L2_PREFIX = "convsensor"
+# Stored (normalized) form of convsensor:response:{agent}:{ts}: the only key
+# family summarize_conversations acts on.
+_RESPONSE_KEY_PREFIX = f"{_L2_PREFIX}_response_"
 
 # ── Summarization Constants ──────────────────────────────────────────────────
 _SUMMARY_DEFAULT_EXPIRY_DAYS = 30
@@ -100,8 +108,12 @@ async def _write_to_l2(
     scope: str = "household",
     expiration_days: int = 2,
     force_new: bool = True,
+    owner: str = "",
 ) -> bool:
-    """Write an entry to L2 memory. Swallows errors for resilience."""
+    """Write an entry to L2 memory. Swallows errors for resilience.
+
+    owner: person slug(s), comma-joined, for private (scope "user") rows.
+    """
     try:
         result = pyscript.memory_set(  # noqa: F821
             key=key,
@@ -110,6 +122,7 @@ async def _write_to_l2(
             expiration_days=expiration_days,
             tags=tags,
             force_new=force_new,
+            owner=owner,
         )
         resp = await result
         if resp and resp.get("status") == "ok":
@@ -126,12 +139,24 @@ async def _write_to_l2(
         return False
 
 
-async def _search_l2(query: str, limit: int = 50) -> list[dict[str, Any]]:
-    """Search L2 memory for entries. Returns empty list on failure."""
+async def _search_l2(
+    query: str,
+    limit: int = 50,
+    include_related: bool = True,
+    owner: str = "",
+) -> list[dict[str, Any]]:
+    """Search L2 memory for entries. Returns empty list on failure.
+
+    include_related=False leaves out the graph-related rows memory_search
+    appends; the summarizer passes False because those rows belong to other
+    key families.
+    """
     try:
         result = pyscript.memory_search(  # noqa: F821
             query=query,
             limit=limit,
+            include_related=include_related,
+            owner=owner,
         )
         resp = await result
         if resp and resp.get("status") == "ok":
@@ -155,20 +180,15 @@ async def _forget_l2(key: str) -> bool:
 
 
 async def _tag_entry(key: str, entry: dict, new_tag: str, extend_days: int = 0) -> bool:
-    """Add a tag to an existing L2 entry by re-writing with updated tags."""
+    """Add a tag to an existing L2 entry in place (memory_retag keeps value, owner and expiry).
+
+    extend_days > 0 sets the expiry to now + extend_days instead. `entry` is
+    no longer read; it stays in the signature so the callers are unchanged.
+    """
     try:
-        existing_tags = entry.get("tags", "")
-        updated_tags = f"{existing_tags} {new_tag}".strip()
-        kwargs: dict[str, Any] = {
-            "key": key,
-            "value": entry.get("value", ""),
-            "scope": entry.get("scope", "user"),
-            "tags": updated_tags,
-            "force_new": True,
-        }
-        if extend_days > 0:
-            kwargs["expiration_days"] = extend_days
-        result = pyscript.memory_set(**kwargs)  # noqa: F821
+        result = pyscript.memory_retag(  # noqa: F821
+            key=key, add_tags=new_tag, extend_days=extend_days,
+        )
         resp = await result
         return bool(resp and resp.get("status") == "ok")
     except Exception as exc:
@@ -292,7 +312,15 @@ def _on_conversation_finished(**kwargs):
 
     # --- L2 write (if enabled) ---
     l2_writes = int(current_attrs.get("l2_writes", 0))
-    if state.get("input_boolean.ai_conversation_sensor_enabled") == "on":  # noqa: F821
+    l2_private_skips = int(current_attrs.get("l2_private_skips", 0))
+    # Turns are private to the person(s) they belong to (2026-12-06, choice A).
+    # [] = the house can't tell who is speaking and the user chose not to save.
+    people = session_people()
+    l2_enabled = state.get("input_boolean.ai_conversation_sensor_enabled") == "on"  # noqa: F821
+    if l2_enabled and not people:
+        l2_private_skips += 1
+    if l2_enabled and people:
+        owner = ",".join(people)
         ts = int(_time.time())
         # Derive short agent name from friendly_name (slug unreliable for generic entities)
         agent_short = (
@@ -306,15 +334,56 @@ def _on_conversation_finished(**kwargs):
         retention_days = int(
             float(state.get("input_number.ai_conversation_history_retention_days") or 7)  # noqa: F821
         )
-        await _write_to_l2(key, value, tags, expiration_days=retention_days, force_new=True)
-        l2_writes += 1
+        ok = await _write_to_l2(
+            key, value, tags, scope="user",
+            expiration_days=retention_days, force_new=True, owner=owner,
+        )
+        if ok:
+            l2_writes += 1
+            # Summarize this session once it has been quiet for the gap
+            task.create(_summarize_session_later, agent_short, owner)  # noqa: F821
 
     _set_result(
         "active",
         last_event=agent_display_name,
         events_captured=events_captured,
         l2_writes=l2_writes,
+        l2_private_skips=l2_private_skips,
     )
+
+
+# ── Session-end summaries (2026-12-06) ─────────────────────────────────────
+
+_SESSION_GAP_ENTITY = "input_number.ai_conversation_session_gap_minutes"
+
+
+async def _summarize_session_later(agent: str, owner: str):
+    """Summarize one (agent, person) session once it has been quiet for the gap.
+
+    Every new turn of the same agent with the same person restarts the wait
+    (task.unique), so each session gets its own summary soon after it ends,
+    instead of only in the nightly batch, and the agent can recall it next
+    time. The nightly conversation_summarizer run stays as the safety net.
+    """
+    task.unique(f"convsensor_session_{agent}_{owner.replace(',', '_')}")  # noqa: F821
+    try:
+        gap = int(float(state.get(_SESSION_GAP_ENTITY) or 15))  # noqa: F821
+    except (NameError, TypeError, ValueError):
+        gap = 15
+    gap = max(5, min(gap, 120))
+    task.sleep(gap * 60)  # noqa: F821
+    try:
+        result = await summarize_conversations(
+            min_conversations=1, only_agent=agent, only_owner=owner,
+        )
+    except Exception as exc:
+        log.warning(f"[{_MODULE}] session summary failed for {agent}: {exc}")  # noqa: F821
+        return
+    if (result or {}).get("summaries_created"):
+        try:
+            service.call("pyscript", "session_memory_refresh")  # noqa: F821
+        except Exception as exc:
+            log.warning(f"[{_MODULE}] session_memory_refresh failed: {exc}")  # noqa: F821
 
 
 # ── Summarization Helpers ────────────────────────────────────────────────────
@@ -359,6 +428,8 @@ async def summarize_conversations(
     summary_expiry_days: int = 30,
     llm_instance: str = "",
     budget_floor: int = 30,
+    only_agent: str = "",
+    only_owner: str = "",
 ):
     """
     yaml
@@ -437,6 +508,20 @@ async def summarize_conversations(
             max: 100
             step: 5
             mode: slider
+      only_agent:
+        name: Only Agent
+        description: Summarize only this agent (e.g. doctor_portuondo). Blank = all agents.
+        default: ""
+        selector:
+          text:
+      only_owner:
+        name: Only Owner
+        description: >-
+          Summarize only this person's conversations (a person slug, or
+          comma-joined slugs for shared ones). Blank = everyone.
+        default: ""
+        selector:
+          text:
     """
     if _is_test_mode():
         log.info(f"[{_MODULE}] [TEST]: would summarize conversations")  # noqa: F821
@@ -467,8 +552,25 @@ async def summarize_conversations(
 
     _set_result("summarizing")
 
-    # ── Search L2 for conversation response entries ──
-    raw = await _search_l2("conversation response", limit=max_conv * 2)
+    # ── Search L2 for conversation response entries, once per person ──
+    # Turns are private to their owner (scope user), so read as each person in
+    # turn. A row shared by several people comes back once per reader and is
+    # de-duplicated by key. Ownerless legacy rows are skipped below.
+    want_agent = str(only_agent or "").strip().lower()
+    want_owner = normalize_owner(only_owner)
+    readers = [want_owner] if want_owner else get_person_slugs()
+    raw = []
+    seen_keys = []
+    for reader in readers:
+        rows = await _search_l2(
+            "conversation response", limit=max_conv * 2,
+            include_related=False, owner=reader,
+        )
+        for row in rows:
+            row_key = row.get("key", "")
+            if row_key and row_key not in seen_keys:
+                seen_keys.append(row_key)
+                raw.append(row)
     if not raw:
         result = {
             "status": "ok", "op": "summarize_conversations",
@@ -480,12 +582,23 @@ async def summarize_conversations(
         _set_result("test" if test_mode else "ok", **result)
         return result
 
-    # ── Filter: not already tagged ──
+    # ── Filter: own response rows, readable, not already tagged ──
     candidates = []
     for entry in raw:
+        if entry.get("restricted"):
+            continue
+        if not str(entry.get("key", "")).startswith(_RESPONSE_KEY_PREFIX):
+            continue
         tags = entry.get("tags", "")
         tag_set = set(tags.split()) if tags else set()
         if "summarized" in tag_set or "archived" in tag_set:
+            continue
+        row_owner = normalize_owner(entry.get("owner", ""))
+        if not row_owner:
+            continue  # legacy ownerless row: speaker unknown, never summarized
+        if want_owner and row_owner != want_owner:
+            continue
+        if want_agent and _extract_agent_from_conversation_tags(tags) != want_agent:
             continue
         candidates.append(entry)
         if len(candidates) >= max_conv:
@@ -502,12 +615,13 @@ async def summarize_conversations(
         _set_result("test" if test_mode else "ok", **result)
         return result
 
-    # ── Group by agent ──
+    # ── Group by agent AND owner: two people's sessions never share a summary ──
     agent_groups: dict[str, list[dict[str, Any]]] = {}
     for entry in candidates:
         agent = _extract_agent_from_conversation_tags(entry.get("tags", ""))
         if agent:
-            agent_groups.setdefault(agent, []).append(entry)
+            group_key = agent + "|" + normalize_owner(entry.get("owner", ""))
+            agent_groups.setdefault(group_key, []).append(entry)
 
     # ── Budget pre-check ──
     try:
@@ -541,7 +655,8 @@ async def summarize_conversations(
     total_tokens = 0
     budget_exhausted = False
 
-    for agent, entries in sorted(agent_groups.items()):
+    for group_key, entries in sorted(agent_groups.items()):
+        agent, group_owner = group_key.split("|", 1)
         if len(entries) < min_conv:
             agents_skipped.append(agent)
             entries_skipped += len(entries)
@@ -590,7 +705,7 @@ async def summarize_conversations(
         total_tokens += resp.get("tokens_used", 0)
 
         # ── Store summary ──
-        ts = int(_time.time())
+        ts = int(_time.time() * 1000)  # ms: two people's groups never collide
         summary_key = f"{_L2_PREFIX}:summary:{agent}:{ts}"
         summary_tags = f"conversation summary {agent}"
 
@@ -598,8 +713,9 @@ async def summarize_conversations(
             key=summary_key,
             value=summary_text,
             tags=summary_tags,
-            scope="household",
+            scope="user",
             expiration_days=expiry,
+            owner=group_owner,
         )
         if not ok:
             log.warning(f"[{_MODULE}] L2 write failed for {agent}")  # noqa: F821

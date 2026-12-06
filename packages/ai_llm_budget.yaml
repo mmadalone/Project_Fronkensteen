@@ -255,6 +255,11 @@ template:
       - name: "ElevenLabs Credits Remaining"
         unique_id: elevenlabs_credits_remaining
         icon: mdi:account-voice
+        # Unavailable (not 0) when the ElevenLabs API can't be read and no manual
+        # cap is set, so an API outage never looks like "credits below floor".
+        availability: >-
+          {{ states('input_number.ai_elevenlabs_credit_cap') | int(0) > 0
+             or states('sensor.elevenlabs_subscription') | is_number }}
         unit_of_measurement: "chars"
         state_class: measurement
         state: >-
@@ -608,6 +613,7 @@ script:
             serper_credits={{ states('sensor.serper_daily_usage') | int(0) }}
           scope: "system"
           tags: "budget,daily,llm,tts,stt,serper"
+          force_new: true
       # ── Step 1b: Record daily usage to budget_history (for rolling sensor) ──
       - alias: "Record daily usage to budget_history"
         continue_on_error: true
@@ -721,11 +727,18 @@ script:
           agent: "_reset"
           reset: true
       # ── Step 5: Deactivate budget fallback if active ──
+      # Not while ElevenLabs credits are at/below the floor: a credit-caused
+      # fallback lasts until credits recover (Fallback Manager: credits_recovered).
       - alias: "Deactivate budget fallback"
         if:
           - condition: state
             entity_id: input_boolean.ai_budget_fallback_active
             state: "on"
+          - condition: template
+            value_template: >-
+              {% set r = states('sensor.elevenlabs_credits_remaining') %}
+              {{ not (r | is_number)
+                 or r | int > states('input_number.ai_elevenlabs_credit_floor') | int(5000) }}
         then:
           - action: input_boolean.turn_off
             target:
@@ -802,6 +815,7 @@ automation:
                     source=startup_catchup
                   scope: "system"
                   tags: "budget,daily,llm,tts,stt,serper"
+                  force_new: true
               - alias: "Record daily usage to budget_history"
                 continue_on_error: true
                 action: pyscript.budget_history_record
@@ -866,6 +880,11 @@ automation:
                   - condition: state
                     entity_id: input_boolean.ai_budget_fallback_active
                     state: "on"
+                  - condition: template
+                    value_template: >-
+                      {% set r = states('sensor.elevenlabs_credits_remaining') %}
+                      {{ not (r | is_number)
+                         or r | int > states('input_number.ai_elevenlabs_credit_floor') | int(5000) }}
                 then:
                   - action: input_boolean.turn_off
                     target:
@@ -993,6 +1012,7 @@ automation:
       Dismisses notification on recovery. Per-satellite pipeline switching
       handled by budget_fallback.yaml blueprint instances.
     mode: single
+    max_exceeded: silent
     triggers:
       - trigger: numeric_state
         entity_id: sensor.ai_llm_budget_remaining
@@ -1004,6 +1024,14 @@ automation:
           {% set floor = states('input_number.ai_elevenlabs_credit_floor') | int(5000) %}
           {{ remaining <= floor }}
         id: credits_exhausted
+      # Credits back above the floor (billing-cycle reset, floor lowered).
+      # Needs a real number: an unavailable sensor is neither low nor recovered.
+      - trigger: template
+        value_template: >-
+          {% set r = states('sensor.elevenlabs_credits_remaining') %}
+          {{ r | is_number
+             and r | int > states('input_number.ai_elevenlabs_credit_floor') | int(5000) }}
+        id: credits_recovered
       - trigger: state
         entity_id: input_boolean.ai_budget_fallback_active
         to: "off"
@@ -1026,6 +1054,15 @@ automation:
                     {% else %}
                       ElevenLabs credits below floor ({{ states('sensor.elevenlabs_credits_remaining') }} chars)
                     {% endif %}
+                  _restore_text: >-
+                    {% if trigger.id == 'budget_exhausted' %}at midnight
+                    {% else %}
+                      {% set ts = state_attr('sensor.elevenlabs_credits_remaining', 'reset_timestamp') | int(0) %}
+                      when ElevenLabs credits are back above the floor{{ (' (next reset ' ~ (ts | timestamp_custom('%b %-d, %H:%M')) ~ ')') if ts > 0 else '' }}
+                    {% endif %}
+                  _restore_spoken: >-
+                    {{ 'until midnight' if trigger.id == 'budget_exhausted'
+                       else 'until the ElevenLabs credits reset' }}
               - action: input_boolean.turn_on
                 target:
                   entity_id: input_boolean.ai_budget_fallback_active
@@ -1034,7 +1071,7 @@ automation:
                   title: "AI Budget Exhausted"
                   message: >-
                     {{ _reason }}. Fallback mode active — using {{ states('input_text.ai_budget_fallback_agent') }}
-                    + HA Cloud TTS. Auto-restores at midnight.
+                    + HA Cloud TTS. Restores automatically {{ _restore_text | trim }}.
                   notification_id: ai_budget_exhausted
               - alias: "TTS announcement via HA Cloud"
                 continue_on_error: true
@@ -1042,7 +1079,7 @@ automation:
                 response_variable: _tts
                 data:
                   text: >-
-                    Attention. {{ _reason }}. Switching to basic mode until midnight.
+                    Attention. {{ _reason }}. Switching to basic mode {{ _restore_spoken | trim }}.
                   voice: "tts.home_assistant_cloud"
                   priority: 1
                   target_mode: "presence"
@@ -1055,6 +1092,25 @@ automation:
                   value: "{{ _reason }} — activated {{ now().strftime('%H:%M') }}"
                   scope: "system"
                   tags: "budget,fallback"
+                  force_new: true
+          # Credits recovered: end a credit-caused fallback, unless the daily
+          # LLM budget is exhausted too (midnight reset clears that one).
+          - conditions:
+              - condition: trigger
+                id: credits_recovered
+            sequence:
+              - condition: state
+                entity_id: input_boolean.ai_budget_fallback_active
+                state: "on"
+              - condition: numeric_state
+                entity_id: sensor.ai_llm_budget_remaining
+                above: 0
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.ai_budget_fallback_active
+              - action: persistent_notification.dismiss
+                data:
+                  notification_id: ai_budget_exhausted
         default:
           # recovery trigger
           - action: persistent_notification.dismiss

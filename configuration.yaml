@@ -101,6 +101,8 @@ recorder:
       - pyscript_running
     entities:
       - sensor.sonarr_shows
+      # Private session summaries: keep them out of history (2026-12-06)
+      - sensor.ai_session_memory
  
 logger:
   default: warning

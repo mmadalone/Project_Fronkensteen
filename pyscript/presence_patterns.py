@@ -1172,6 +1172,7 @@ async def sleep_detect_log():
                     "value": value,
                     "scope": "user",
                     "tags": "sleep,health,pattern",
+                    "force_new": True,
                 },
                 blocking=True, return_response=True,
             )
@@ -1232,6 +1233,7 @@ async def meal_passive_log():
                     "value": value,
                     "scope": "user",
                     "tags": "meal,health,pattern",
+                    "force_new": True,
                 },
                 blocking=True, return_response=True,
             )

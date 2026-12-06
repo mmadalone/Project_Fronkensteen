@@ -8,6 +8,9 @@ blueprint:
     Cooldown prevents alert spam during sustained high-cost periods.
 
     ### Recent changes
+
+    - **v1.2:** Fix critical-alert L2 log, which errored and wrote nothing
+
     - **v1.1:** Six inputs were used in templates without being declared as
       variables, so the alert reported a cost of €0, never sent the push
       notification, spoke even with TTS turned off, ignored the cooldown
@@ -222,6 +225,7 @@ actions:
       - alias: "Log to L2"
         continue_on_error: true
         action: pyscript.memory_set
+        response_variable: _mem
         data:
           key: "budget_cost_alert:{{ now().strftime('%Y-%m-%d') }}"
           value: >-
@@ -229,3 +233,4 @@ actions:
             €{{ _cost | round(2) }} — auto-downgrade activated {{ now().strftime('%H:%M') }}
           scope: "system"
           tags: "budget,cost_alert,fallback"
+          force_new: true

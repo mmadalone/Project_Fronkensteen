@@ -344,6 +344,7 @@ _last_item_completed_at: float = 0.0
 _current_item: dict | None = None
 _preempted = False
 _pre_queue_playing: dict = {}  # entity_id → True if was playing before queue started
+_esphome_players: set = set()  # media_player entities on the esphome platform (startup discovery)
 result_entity_name: dict[str, str] = {}
 
 
@@ -454,6 +455,34 @@ def _discover_speakers_from_registry_sync(registry_file: str) -> dict:
 async def _discover_speakers_from_registry(registry_file: str) -> dict:
     """Async wrapper — @pyscript_executor handles thread dispatch."""
     return _discover_speakers_from_registry_sync(registry_file)
+
+
+@pyscript_executor  # noqa: F821
+def _discover_esphome_players_sync(registry_file: str) -> list:
+    """media_player entities on the esphome platform (sync).
+
+    Their state tracks announcement playback (playing -> idle when the audio
+    really ends), so announce-native items on them can end on that edge
+    instead of the text-length estimate. Sonos and other announce-capable
+    players are deliberately not included: their state during an
+    announcement is not reliable.
+    """
+    import json as _json
+    found = []
+    try:
+        with open(registry_file, "r") as fh:
+            data = _json.loads(fh.read())
+        for entry in data.get("data", {}).get("entities", []):
+            eid = entry.get("entity_id", "")
+            if (
+                eid.startswith("media_player.")
+                and entry.get("platform") == "esphome"
+                and not entry.get("disabled_by")
+            ):
+                found.append(eid)
+    except Exception:
+        pass
+    return found
 
 
 async def _rebuild_speaker_config() -> dict:
@@ -1123,6 +1152,51 @@ async def _maybe_preempt(new_priority: int) -> bool:
 
 
 
+async def _wait_announce_edge(speaker, est_secs: float, gen_buf: float):
+    """End an announce-native item on the speaker's playing -> idle edge.
+
+    Only for ESPHome players (_esphome_players). Measured 2026-12-05 on the
+    workshop ESP: the playing -> idle edge matched the real end of the audio
+    every time, while the text-length estimate overshot by 4-8s (est/actual
+    16.2/9.6, 18.8/10.7, 17.1/13.2) and held the handoff mic ~7s too long.
+
+    Returns (done, seconds_spent). done=False means the caller falls back to
+    the estimate: not an ESPHome player, or the start of playback was never
+    seen (clip too short to catch, dispatch failed). The caller must not call
+    this when the speaker was already playing before the item (music
+    underneath never leaves 'playing').
+    """
+    loop = asyncio.get_event_loop()
+    t0 = loop.time()
+    if not isinstance(speaker, str) or speaker not in _esphome_players:
+        return False, 0.0
+    # Phase 1: playback must START after dispatch (TTS generation + lead-in)
+    start_deadline = t0 + min(est_secs, gen_buf + 5.0)
+    started = False
+    while loop.time() < start_deadline:
+        if _preempted:
+            return True, loop.time() - t0
+        if _is_speaker_playing(speaker):
+            started = True
+            break
+        await asyncio.sleep(0.1)
+    if not started:
+        return False, loop.time() - t0
+    # Phase 2: wait for it to stop. Same worst case as before (estimate + cap).
+    hard_deadline = t0 + est_secs + _get_playback_timeout()
+    while loop.time() < hard_deadline:
+        if _preempted:
+            break
+        if not _is_speaker_playing(speaker):
+            # Debounce: a brief blip back to 'playing' keeps waiting
+            await asyncio.sleep(PLAYBACK_SETTLE_DELAY)
+            if not _is_speaker_playing(speaker):
+                break
+            continue
+        await asyncio.sleep(0.25)
+    return True, loop.time() - t0
+
+
 async def _process_queue() -> None:
     global _processing, _current_item, _preempted, _pre_queue_playing, _last_item_completed_at
     _set_result("processing", op="queue_drain")
@@ -1165,12 +1239,28 @@ async def _process_queue() -> None:
                             text_len = len(item.get("text") or "")
                             gen_buf = _get_generation_buffer()
                             est_secs = max(2.0, text_len / 11.0) + gen_buf
-                            log.info(  # noqa: F821
-                                f"tts_queue: announce-native wait "
-                                f"{est_secs:.1f}s for {text_len} chars "
-                                f"(gen_buf={gen_buf:.1f})"
-                            )
-                            await asyncio.sleep(est_secs)
+                            # ESPHome players: end on the real playback edge
+                            # (see _wait_announce_edge). Everything else, and
+                            # any ESP item whose start was not seen, keeps the
+                            # estimate + tail-extend below.
+                            _edge_done, _edge_spent = (False, 0.0)
+                            if not item.get("_was_playing_before"):
+                                _edge_done, _edge_spent = await _wait_announce_edge(
+                                    speaker, est_secs, gen_buf
+                                )
+                            if _edge_done:
+                                log.info(  # noqa: F821
+                                    f"tts_queue: announce-native ended on playback "
+                                    f"edge after {_edge_spent:.1f}s (estimate "
+                                    f"{est_secs:.1f}s) on {speaker}"
+                                )
+                            else:
+                                log.info(  # noqa: F821
+                                    f"tts_queue: announce-native wait "
+                                    f"{est_secs:.1f}s for {text_len} chars "
+                                    f"(gen_buf={gen_buf:.1f})"
+                                )
+                                await asyncio.sleep(max(0.0, est_secs - _edge_spent))
                             # The estimate alone is not enough. Measured against
                             # real playback on the workshop ESP it misses in both
                             # directions (est/actual: 19.5/19.1, 16.2/9.6,
@@ -2405,7 +2495,7 @@ async def _on_tts_test_mode_changed(**kwargs):
 async def tts_queue_startup():
     _ensure_result_entity_name(force=True)
     # Load TTS entity remap (deferred from module level to avoid blocking event loop)
-    global _TTS_ENTITY_REMAP, _PROFILE_TO_AGENT, _VOICE_UUID_TO_PROFILE
+    global _TTS_ENTITY_REMAP, _PROFILE_TO_AGENT, _VOICE_UUID_TO_PROFILE, _esphome_players
     try:
         _TTS_ENTITY_REMAP, _PROFILE_TO_AGENT, _VOICE_UUID_TO_PROFILE = await _build_tts_remap()
         if _TTS_ENTITY_REMAP:
@@ -2422,6 +2512,16 @@ async def tts_queue_startup():
 
     # Rebuild speaker config from registry + existing file
     await _rebuild_speaker_config()
+
+    # ESPHome players: announce-native items end on their playback edge
+    try:
+        _esphome_players = set(_discover_esphome_players_sync(ENTITY_REGISTRY_FILE))
+        log.info(  # noqa: F821
+            f"tts_queue: {len(_esphome_players)} ESPHome player(s) end announcements "
+            f"on the playback edge: {sorted(_esphome_players)}"
+        )
+    except Exception as e:
+        log.warning(f"tts_queue: ESPHome player discovery failed ({e}) — estimate only")  # noqa: F821
 
     # I-33: Restore budget counters from L2 (with retry backoff)
     await _budget_restore_from_l2()

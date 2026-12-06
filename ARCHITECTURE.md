@@ -356,6 +356,8 @@ Every voice interaction assembles context from three layers before the LLM proce
 
 L1 is injected into every agent system prompt via the `ai_context_hot.yaml` package template sensor. L2 and L3 are fetched on-demand by agent tools during conversation.
 
+**Session memory (per agent, per person).** One slice of L2 is also injected automatically: each agent's own recent session summaries with the person it is talking to, read from its own attribute of `sensor.ai_session_memory`, right after the hot context. `conversation_sensor.py` saves turns and per-session summaries private to that person. `memory.py` publishes the sensor, and the same rule filters agents' own memory searches. Who a conversation belongs to comes from presence: one person home means it's theirs. When the house can't tell who is speaking, `input_select.ai_session_memory_when_unsure` decides (default: don't save or recall). Details: [memory README](readme/pyscript/memory-readme.md#session-memory-agents-recalling-their-own-past-conversations).
+
 ---
 
 ## File Layout

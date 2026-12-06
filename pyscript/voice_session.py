@@ -247,8 +247,8 @@ async def voice_session_continuous(
 
     For music feedback sessions, context is injected into a hot-context
     sensor (sensor.ai_music_feedback_context) so the agent sees it on
-    EVERY pipeline turn — even after duplicate_wake_up recovery or
-    satellite auto-restart. No extra_system_prompt needed for music.
+    EVERY pipeline turn — even after a satellite restart. No
+    extra_system_prompt needed for music.
 
     Two-phase approach:
       Phase A — announce media: Play composition via assist_satellite.announce
@@ -256,14 +256,14 @@ async def voice_session_continuous(
       Phase B — open mic once: Single start_conversation call. Satellite
         handles continuous conversation natively. Pyscript monitors for
         timeout, stop signal, pending requests, or idle timeout.
-        ESPHome handles duplicate_wake_up recovery on-device.
+        The satellite firmware ignores duplicate_wake_up_detected; nothing
+        retries it (a firmware retry caused the 2026-12-05 mic loop).
 
     yaml
     name: Voice Session — Continuous Loop
     description: >-
       Two-phase: announce media, then open mic once with hot-context.
-      Satellite handles continuous conversation. ESPHome self-heals
-      duplicate_wake_up on-device.
+      Satellite handles continuous conversation natively.
     fields:
       satellite:
         name: Satellite Entity
@@ -433,7 +433,8 @@ async def voice_session_continuous(
     #   - stop signal (helper OFF)
     #   - new pending request (re-compose)
     #   - satellite idle for >5s (conversation truly ended)
-    # ESPHome handles duplicate_wake_up recovery on-device.
+    # The satellite firmware ignores duplicate_wake_up_detected; nothing
+    # retries it.
     while time.monotonic() < deadline:
         if state.get("sensor.ai_continuous_conversation_active") == "off":  # noqa: F821
             log.info("voice_session: stop signal received")  # noqa: F821

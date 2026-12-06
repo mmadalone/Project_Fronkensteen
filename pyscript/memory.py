@@ -3,7 +3,7 @@
 Manages the persistent SQLite-backed memory layer (memory.db) with
 key-value CRUD, tag-based and full-text search, optional vec0 semantic
 embeddings, cross-key linking, TTL-based expiry, and automatic
-housekeeping. Exposes services for set, get, forget, search, link,
+housekeeping. Exposes services for set, get, forget, retag, search, link,
 reindex, and archive operations used by every other pyscript module.
 """
 import asyncio
@@ -22,8 +22,10 @@ from shared_utils import (
     build_result_entity_name,
     get_person_slugs,
     load_entity_config,
+    normalize_owner,
     resolve_memory_owner,
     resolve_memory_owner_with_confidence,
+    session_people,
 )
 
 DB_PATH = Path("/config/memory.db")
@@ -90,23 +92,111 @@ _db_mode: str = "normal"  # normal | read_only | unavailable
 _db_write_fail_count: int = 0
 _DB_WRITE_FAIL_THRESHOLD: int = 3
 _db_mode_lock = threading.Lock()
+# Last mode announced through ai_memory_mode_changed (interpreted code only).
+_db_mode_announced: str = "normal"
 
 
 # ── QS-5: access control ─────────────────────────────────────────────────
 
-def _check_access(row_owner: str, row_scope: str, requesting_user: str) -> str:
-    """Return 'full' or 'restricted' (Tier B).
+# Scopes every requester may read. Must equal shared_utils.MEMORY_SHARED_SCOPES
+# and MEMORY_MODULE_SCOPES (the offline harness asserts both pairs).
+_SHARED_SCOPES = ("household", "session", "couple")
+_MODULE_SCOPES = ("system", "music")
 
-    full:       caller can see key + value.
-    restricted: caller can see key/scope/tags, but value is redacted.
+# Module runtime, raw-log and derived families. They are never mirrored to the
+# to-do list and never selected by the nightly embedding batch.
+# Semantics: exact, case-sensitive str.startswith against the stored key.
+NON_AGENT_KEY_PREFIXES = (
+    "music_play_", "music_spotify_", "music_taste_", "music_daily_",
+    "away_", "budget_counters_", "budget_daily_", "budget_fallback_",
+    "budget_cost_alert_", "dispatch_keywords_", "scene_pref_",
+    "pattern_transition_", "pattern_dwell_", "routine_",
+    "prediction_feedback_", "g13_arrival_", "announced_", "sleep_lights_",
+    "handoff_context_", "therapy_", "email_priority",
+    "whisper_interaction_", "whisper_selflog_", "whisper_mood_",
+    "whisper_topic_", "contact_msg_", "convsensor_response_",
+    "interview_exchange_", "media_upcoming_", "media_downloads_",
+    "project_", "calendar_today_", "calendar_tomorrow_", "calendar_create_",
+    "calendar_delete_", "calendar_edit_", "calendar_find_", "escalation_",
+    "theatrical_", "focus_snooze_", "bedtime_actual", "winddown_",
+    "_schema", "_health", "current_agent", "auto_off_zones",
+)  # 46 entries, no duplicates
+
+
+@pyscript_compile  # noqa: F821
+def _can_read(row_owner: str, row_scope: str, readers: list[str] | None) -> bool:
+    """Return True when readers may see a row's value (QS-5 Tier B).
+
+    readers=None is an internal or maintenance read and always passes.
+    Shared (household/session/couple) and module (system/music) scopes are
+    readable by everyone, and so are legacy ownerless rows. Otherwise every
+    reader must be in the row's owner set (comma-joined slugs); an empty
+    reader list reads none of those rows. Pure, so executors can call it.
     """
-    if row_scope in ("household", "session", "couple"):
-        return "full"
-    if not row_owner:  # legacy unassigned → full access
-        return "full"
-    if row_owner == requesting_user:
-        return "full"
-    return "restricted"
+    if readers is None:
+        return True
+    sc = (row_scope or "").strip().lower()
+    if sc in _SHARED_SCOPES or sc in _MODULE_SCOPES:
+        return True
+    owner_set = [o.strip() for o in (row_owner or "").split(",") if o.strip()]
+    if not owner_set:
+        return True
+    rs = [r for r in readers if r]
+    if not rs:
+        return False
+    for r in rs:
+        if r not in owner_set:
+            return False
+    return True
+
+
+@pyscript_compile  # noqa: F821
+def _session_summary_blocked(row_key, row_owner, row_scope, session_readers) -> bool:
+    """True when a session summary must stay hidden from an agent's own search.
+
+    session_readers is None when the caller named an owner (internal callers,
+    or a user who identified themselves): no extra rule then. Otherwise it is
+    shared_utils.session_people(): a private conversation summary
+    (convsensor_summary_*) is readable only by those people, and by nobody
+    when the house can't tell who is speaking and the user chose not to
+    recall (2026-12-06). Legacy ownerless rows are unchanged.
+    """
+    if session_readers is None:
+        return False
+    if not str(row_key or "").startswith("convsensor_summary_"):
+        return False
+    if not str(row_owner or "").strip():
+        return False
+    if not session_readers:
+        return True
+    return not _can_read(row_owner, row_scope, session_readers)
+
+
+@pyscript_compile  # noqa: F821
+def _non_agent_key_clause(col: str) -> tuple[str, list[Any]]:
+    """Return (sql, params) that exclude NON_AGENT_KEY_PREFIXES on column col.
+
+    Exact, case-sensitive prefix test like str.startswith. LIKE is not used
+    because its '_' is a wildcard; substr() compares the literal prefix.
+    """
+    parts: list[str] = []
+    params: list[Any] = []
+    for prefix in NON_AGENT_KEY_PREFIXES:
+        parts.append(f"substr({col}, 1, ?) <> ?")
+        params.append(len(prefix))
+        params.append(prefix)
+    return " AND ".join(parts), params
+
+
+def _readers_for(owner: str = "") -> list[str]:
+    """Resolve who a read speaks for: the explicit owner set, else the active user.
+
+    Always resolved with scope 'user', never with the row's scope: module
+    scopes resolve to no owner, which would read as 'nobody'.
+    """
+    resolved = str(resolve_memory_owner(owner, "user") or "")
+    return [s.strip() for s in resolved.split(",") if s.strip()]
+
 
 result_entity_name: dict[str, str] = {}
 
@@ -152,6 +242,65 @@ def _get_db_connection() -> sqlite3.Connection:
     conn.execute("PRAGMA temp_store=MEMORY;")
     conn.execute("PRAGMA busy_timeout=3000;")
     return conn
+
+
+@pyscript_compile  # noqa: F821
+def _get_db_connection_vec() -> tuple[sqlite3.Connection, str]:
+    """Return (conn, vec_err): _get_db_connection() with sqlite-vec loaded if present.
+
+    vec_err is '' when vec0 loaded, 'vec0_missing' when /config/vec0.so does
+    not exist, or 'vec0_load_failed: ...'. Never raises for vec0; the async
+    caller logs (AP-71). Keyed on the .so rather than _VEC_AVAILABLE, so
+    deletes also work between a module reload and the startup health check.
+    """
+    conn = _get_db_connection()
+    if not Path(f"{VEC0_PATH}.so").exists():
+        return conn, "vec0_missing"
+    err = ""
+    try:
+        conn.enable_load_extension(True)
+        conn.load_extension(VEC0_PATH)
+    except Exception as exc:  # noqa: BLE001
+        err = f"vec0_load_failed: {exc}"
+    try:
+        conn.enable_load_extension(False)
+    except Exception:  # noqa: BLE001
+        pass
+    return conn, err
+
+
+@pyscript_compile  # noqa: F821
+def _vec_delete_keys(
+    conn: sqlite3.Connection, vec_err: str, keys: list[str]
+) -> tuple[int, str]:
+    """Delete the vectors of keys inside the caller's open transaction.
+
+    Point deletes: an IN (...) list is a full vec0 scan on this build.
+    Returns (deleted, problem); problem is '' on success and when there is
+    nothing to do (no keys, or no mem_vec table on this install). Never
+    raises, so a vector failure cannot undo the row delete.
+    """
+    if not keys:
+        return 0, ""
+    try:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mem_vec'"
+        ).fetchone() is not None
+    except Exception as exc:  # noqa: BLE001
+        return 0, f"vec_table_check_failed: {exc}"
+    if not has_table:
+        return 0, ""
+    if vec_err:
+        return 0, vec_err
+    deleted = 0
+    try:
+        for k in keys:
+            cur = conn.execute("DELETE FROM mem_vec WHERE key = ?", (k,))
+            if cur.rowcount and cur.rowcount > 0:
+                deleted += cur.rowcount
+    except Exception as exc:  # noqa: BLE001
+        return deleted, f"vec_delete_failed: {exc}"
+    return deleted, ""
 
 
 @pyscript_compile  # noqa: F821
@@ -294,7 +443,16 @@ def _ensure_db() -> None:
         ).fetchone()
         if _qs5_row is None:
             _now_bf = datetime.now(UTC).isoformat()
-            for _slug in get_person_slugs():
+            # get_person_slugs is interpreted pyscript: from this compiled
+            # function it returns an un-awaited coroutine, not a list, and
+            # iterating it raised TypeError on every fresh memory.db. Keys are
+            # normalized to [a-z0-9_], so the ':' patterns below match no row
+            # memory_set ever wrote; with no slugs only the marker is written.
+            _slugs = get_person_slugs()
+            if asyncio.iscoroutine(_slugs):
+                _slugs.close()
+                _slugs = []
+            for _slug in _slugs:
                 conn.execute("""
                     UPDATE mem SET owner=?
                     WHERE owner='' AND scope='user'
@@ -734,6 +892,99 @@ def _set_result(state_value: str = "ok", **attrs: Any) -> None:
     state.set(RESULT_ENTITY, value=state_value, new_attributes=attrs)  # noqa: F821
 
 
+# ── sensor.memory_result: no stored values (recorder copies) ─────────────────
+
+
+@pyscript_compile  # noqa: F821
+def _value_sha12(value: Any) -> str:
+    """First 12 hex digits of sha256 of the stored value, verbatim (None = '')."""
+    import hashlib as _hashlib
+
+    text = "" if value is None else str(value)
+    return _hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+@pyscript_compile  # noqa: F821
+def _value_len(value: Any) -> int:
+    """Length of the stored value in characters (0 for None)."""
+    return 0 if value is None else len(str(value))
+
+
+@pyscript_compile  # noqa: F821
+def _sensor_row_attrs(row: dict[str, Any]) -> dict[str, Any]:
+    """Copy a row payload for sensor.memory_result, replacing value with its hash and length.
+
+    Service responses keep the value; only the sensor (and so the recorder)
+    stops carrying it.
+    """
+    attrs: dict[str, Any] = {}
+    for name, val in (row or {}).items():
+        if name != "value":
+            attrs[name] = val
+    raw = (row or {}).get("value")
+    attrs["value_sha12"] = _value_sha12(raw)
+    attrs["value_len"] = _value_len(raw)
+    return attrs
+
+
+@pyscript_compile  # noqa: F821
+def _match_keys(matches: list[dict[str, Any]] | None) -> list[str]:
+    """Keys of a candidate list, same order (the sensor carries keys, not previews)."""
+    out: list[str] = []
+    for match in matches or []:
+        if isinstance(match, dict):
+            out.append(match.get("key", ""))
+    return out
+
+
+@pyscript_compile  # noqa: F821
+def _parse_bool(value: Any, default: bool = False) -> bool:
+    """Parse a service boolean like force_new: strings by keyword, others by truth."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+    return bool(value)
+
+
+# ── Throttled warnings (interpreted: they call log) ──────────────────────────
+
+_VEC_PROBLEM_LAST_LOG: dict[str, float] = {}
+_IDENTITY_UNCERTAIN_LAST_LOG: dict[str, float] = {}
+# 'FTS variant failed' throttle: monotonic time of the last warning, and the
+# failed variants not logged since then.
+_FTS_VARIANT_LOG: dict[str, float] = {"last": -1e9, "suppressed": 0}
+
+
+def _log_vec_problem(op: str, problem: str, n_keys: int) -> None:
+    """Warn, at most once per op per hour, that deleted rows kept their vectors."""
+    now_m = time.monotonic()
+    if now_m - _VEC_PROBLEM_LAST_LOG.get(op, -1e9) < 3600:
+        return
+    _VEC_PROBLEM_LAST_LOG[op] = now_m
+    log.warning(  # noqa: F821
+        f"memory {op}: vectors of {n_keys} deleted row(s) were not removed "
+        f"({problem}); they remain as orphans in mem_vec"
+    )
+
+
+def _warn_identity_uncertain(key_norm: str) -> None:
+    """Warn, at most once per key family per hour, that a scope=user write was refused.
+
+    Only the family is logged (keys can contain contact names); the full key
+    goes to sensor.memory_result as for every other op.
+    """
+    family = (key_norm or "").split("_", 1)[0] or "?"
+    now_m = time.monotonic()
+    if now_m - _IDENTITY_UNCERTAIN_LAST_LOG.get(family, -1e9) < 3600:
+        return
+    _IDENTITY_UNCERTAIN_LAST_LOG[family] = now_m
+    log.warning(  # noqa: F821
+        f"memory_set refused a scope=user write ({family}_*): identity_uncertain - "
+        "dual occupancy with a confidence gap under 20 and no owner passed"
+    )
+
+
 @pyscript_compile  # noqa: F821
 def _reset_db_ready() -> None:
     """Mark the cached DB-ready flag as stale so the next call rebuilds."""
@@ -863,8 +1114,16 @@ def _memory_key_exists_db_sync(key_norm: str) -> bool:
 
 
 @pyscript_executor  # noqa: F821
-def _memory_get_db_sync(key_norm: str) -> tuple[str, dict[str, Any] | None]:
-    """Fetch a memory by key, updating access time and handling expiry."""
+def _memory_get_db_sync(
+    key_norm: str, touch: bool = True, readers: list[str] | None = None
+) -> tuple[str, dict[str, Any] | None]:
+    """Fetch a memory by key and report 'hidden', 'expired', 'not_found' or 'ok'.
+
+    readers=None is an internal or maintenance read (no access check). A row
+    the readers may not see returns ('hidden', {key, scope, tags, owner}),
+    with no value and no bump, checked before expiry. last_used_at is bumped
+    only when touch is set and the row is readable and not expired.
+    """
     for attempt in range(2):
         try:
             _ensure_db_once(force=attempt == 1)
@@ -883,15 +1142,25 @@ def _memory_get_db_sync(key_norm: str) -> tuple[str, dict[str, Any] | None]:
                     "expires_at": row["expires_at"],
                     "owner": row["owner"] if "owner" in row.keys() else "",
                 }
+                if readers is not None and not _can_read(
+                    row_data["owner"], row_data["scope"], readers
+                ):
+                    return "hidden", {
+                        "key": row_data["key"],
+                        "scope": row_data["scope"],
+                        "tags": row_data["tags"],
+                        "owner": row_data["owner"],
+                    }
                 if expired:
                     return "expired", row_data
-                last_used_iso = _utcnow_iso()
-                cur.execute(
-                    "UPDATE mem SET last_used_at=? WHERE key=?",
-                    (last_used_iso, key_norm),
-                )
-                conn.commit()
-            row_data["last_used_at"] = last_used_iso
+                if touch:
+                    last_used_iso = _utcnow_iso()
+                    cur.execute(
+                        "UPDATE mem SET last_used_at=? WHERE key=?",
+                        (last_used_iso, key_norm),
+                    )
+                    conn.commit()
+                    row_data["last_used_at"] = last_used_iso
             return "ok", row_data
         except sqlite3.OperationalError:
             _reset_db_ready()
@@ -935,34 +1204,37 @@ def _vec_knn_search_sync(
 
 @pyscript_executor  # noqa: F821
 def _memory_search_db_sync(
-    query: str, limit: int, query_vec: list[float] | None = None
+    query: str,
+    limit: int,
+    query_vec: list[float] | None = None,
+    blend_w: int = 50,
+    sim_threshold: float = 0.7,
+    errors: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Run the primary search query, returning matching memory rows.
 
     If query_vec is provided and vec0 is loaded, blends FTS5 scores with
-    semantic similarity based on the ai_semantic_blend_weight helper.
+    semantic similarity. blend_w (0=FTS5 only, 100=semantic only) and
+    sim_threshold come from the async caller, which reads the helpers:
+    executor code cannot read state or log (AP-71). Failed FTS variants are
+    appended to errors for the async wrapper to log.
     """
     normalized_query = _normalize_search_text(query)
     query_tokens = set(normalized_query.split()) if normalized_query else set()
 
-    # Read blend weight (0=FTS5 only, 100=semantic only)
-    blend_w = 0
+    # Blend weight (0=FTS5 only, 100=semantic only)
+    sem_weight = 0.0
     if _VEC_AVAILABLE and query_vec:
         try:
-            raw = state.get("input_number.ai_semantic_blend_weight")  # noqa: F821
-            blend_w = int(float(raw)) if raw not in (None, "unknown", "unavailable") else 50
-        except (TypeError, ValueError, NameError):
-            blend_w = 50
-    sem_weight = max(0, min(blend_w, 100)) / 100.0
+            sem_weight = max(0, min(int(blend_w), 100)) / 100.0
+        except (TypeError, ValueError):
+            sem_weight = 0.5
 
-    # Read similarity threshold
-    sim_threshold = 0.7
-    if sem_weight > 0:
-        try:
-            raw = state.get("input_number.ai_semantic_similarity_threshold")  # noqa: F821
-            sim_threshold = float(raw) if raw not in (None, "unknown", "unavailable") else 0.7
-        except (TypeError, ValueError, NameError):
-            sim_threshold = 0.7
+    # Similarity threshold
+    try:
+        sim_threshold = float(sim_threshold)
+    except (TypeError, ValueError):
+        sim_threshold = 0.7
 
     for attempt in range(2):
         try:
@@ -1007,7 +1279,8 @@ def _memory_search_db_sync(
                             (mv, limit),
                         ).fetchall()
                     except sqlite3.Error as error:
-                        log.warning(f"FTS variant failed: {error}")  # noqa: F821
+                        if errors is not None:
+                            errors.append(str(error))
                         continue
                     for row in fetched:
                         key = row["key"]
@@ -1136,12 +1409,17 @@ def _memory_search_db_sync(
 
 
 @pyscript_executor  # noqa: F821
-def _memory_forget_db_sync(key_norm: str) -> int:
-    """Delete a memory row by key and return the number of rows removed."""
+def _memory_forget_db_sync(key_norm: str) -> tuple[int, int, str]:
+    """Delete a memory row, its edges and its vector in one transaction.
+
+    Returns (rows_deleted, vectors_deleted, vec_problem). The vector delete
+    runs even when no row matched, which clears an earlier orphan.
+    """
     for attempt in range(2):
         try:
             _ensure_db_once(force=attempt == 1)
-            with closing(_get_db_connection()) as conn:
+            conn, vec_err = _get_db_connection_vec()
+            with closing(conn):
                 cur = conn.cursor()
                 cur.execute("DELETE FROM mem WHERE key=?", (key_norm,))
                 rowcount = getattr(cur, "rowcount", -1)
@@ -1149,34 +1427,99 @@ def _memory_forget_db_sync(key_norm: str) -> int:
                     "DELETE FROM mem_rel WHERE from_key = ? OR to_key = ?",
                     (key_norm, key_norm),
                 )
-                # ── I-42 Phase 2: clean vec orphans (best-effort, vec0 may not be loaded) ──
-                try:
-                    cur.execute("DELETE FROM mem_vec WHERE key = ?", (key_norm,))
-                except sqlite3.OperationalError:
-                    pass
+                # ── Vector in the same transaction (never raises) ──
+                vec_deleted, vec_problem = _vec_delete_keys(conn, vec_err, [key_norm])
                 deleted = rowcount if rowcount and rowcount > 0 else 0
                 conn.commit()
-            return deleted
+            return deleted, vec_deleted, vec_problem
         except sqlite3.OperationalError:
             _reset_db_ready()
             if attempt == 0:
                 time.sleep(0.1)
                 continue
             raise
-    return 0
+    return 0, 0, ""
 
 
 @pyscript_executor  # noqa: F821
-def _memory_purge_expired_db_sync(grace_days: int = 0) -> int:
-    """Remove expired rows older than the grace period and report how many were purged."""
+def _memory_retag_db_sync(
+    key_norm: str,
+    add_tokens: list[str],
+    readers: list[str] | None,
+    new_expires_at: str | None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Add tags to an existing row in place; only tags, tags_search and expires_at change.
+
+    Existing tags are kept in order and never removed. expires_at is kept
+    unless new_expires_at is given. Returns ('ok', {tags, expires_at, changed}),
+    ('not_found', None), ('hidden', {owner, scope}) or ('read_only', None).
+    readers=None is an internal call (no access check).
+    """
+    if not _is_write_allowed():
+        return "read_only", None
+    for attempt in range(2):
+        try:
+            _ensure_db_once(force=attempt == 1)
+            with closing(_get_db_connection()) as conn:
+                cur = conn.cursor()
+                row = cur.execute(
+                    "SELECT tags, scope, owner, expires_at FROM mem WHERE key = ?",
+                    (key_norm,),
+                ).fetchone()
+                if row is None:
+                    return "not_found", None
+                row_owner = row["owner"] or ""
+                row_scope = row["scope"] or ""
+                if not _can_read(row_owner, row_scope, readers):
+                    return "hidden", {"owner": row_owner, "scope": row_scope}
+                old_tokens = (row["tags"] or "").split()
+                merged = list(old_tokens)
+                for tok in add_tokens:
+                    if tok and tok not in merged:
+                        merged.append(tok)
+                row_expires = row["expires_at"]
+                expires_at = row_expires if new_expires_at is None else new_expires_at
+                changed = merged != old_tokens or expires_at != row_expires
+                if changed:
+                    tags_raw = " ".join(merged)
+                    cur.execute(
+                        "UPDATE mem SET tags = ?, tags_search = ?, expires_at = ? WHERE key = ?",
+                        (tags_raw, _normalize_tags(tags_raw), expires_at, key_norm),
+                    )
+                    conn.commit()
+                else:
+                    tags_raw = row["tags"] or ""
+            if changed:
+                _track_write_success()
+            return "ok", {"tags": tags_raw, "expires_at": expires_at, "changed": changed}
+        except sqlite3.OperationalError:
+            _reset_db_ready()
+            _track_write_failure()
+            if attempt == 0:
+                time.sleep(0.1)
+                continue
+            raise
+    return "error", None
+
+
+@pyscript_executor  # noqa: F821
+def _memory_purge_expired_db_sync(grace_days: int = 0) -> tuple[int, int, str]:
+    """Remove expired rows older than the grace period, with their vectors.
+
+    Returns (rows_removed, vectors_removed, vec_problem).
+    """
     grace = max(int(grace_days), 0)
     cutoff_dt = datetime.now(UTC) - timedelta(days=grace)
     cutoff_iso = cutoff_dt.isoformat()
     for attempt in range(2):
         try:
             _ensure_db_once(force=attempt == 1)
-            with closing(_get_db_connection()) as conn:
+            conn, vec_err = _get_db_connection_vec()
+            with closing(conn):
                 cur = conn.cursor()
+                # Take the write lock before the SELECT: a row rewritten between
+                # the SELECT and the DELETE would survive but lose its vector.
+                cur.execute("BEGIN IMMEDIATE")
                 # ── I-42 Phase 2: collect keys before delete for vec cleanup ──
                 cur.execute(
                     "SELECT key FROM mem WHERE expires_at IS NOT NULL AND expires_at < ?",
@@ -1189,25 +1532,17 @@ def _memory_purge_expired_db_sync(grace_days: int = 0) -> int:
                 )
                 rowcount = getattr(cur, "rowcount", -1)
                 removed = rowcount if rowcount and rowcount > 0 else 0
-                # ── Clean vec orphans for purged keys (best-effort, vec0 may not be loaded) ──
-                if expired_keys:
-                    try:
-                        placeholders = ",".join("?" * len(expired_keys))
-                        cur.execute(
-                            f"DELETE FROM mem_vec WHERE key IN ({placeholders})",
-                            expired_keys,
-                        )
-                    except sqlite3.OperationalError:
-                        pass
+                # ── Vectors of the purged keys, same transaction (never raises) ──
+                vec_deleted, vec_problem = _vec_delete_keys(conn, vec_err, expired_keys)
                 conn.commit()
-            return removed
+            return removed, vec_deleted, vec_problem
         except sqlite3.OperationalError:
             _reset_db_ready()
             if attempt == 0:
                 time.sleep(0.1)
                 continue
             raise
-    return 0
+    return 0, 0, ""
 
 
 @pyscript_executor  # noqa: F821
@@ -1656,6 +1991,39 @@ def _memory_prune_orphan_rels_db_sync() -> int:
     return 0
 
 
+async def _report_db_mode_switch(mode_before: str, op: str) -> None:
+    """Announce a mode switch that happened inside a write executor.
+
+    Executors cannot log or fire events (AP-71), so each write wrapper calls
+    this after its executor. The switch is judged against the last announced
+    mode, not mode_before: a write already in flight when read-only mode began
+    can succeed and promote the mode back to normal itself, and that return
+    must be announced too, or the read-only notification stays up although
+    writes have resumed. The recovery probe announces through here too, so a
+    read-only episode that was never announced stays silent when it ends.
+    packages/ai_system_recovery.yaml listens to the event.
+    """
+    global _db_mode_announced
+    current = _db_mode
+    if current == _db_mode_announced or current not in ("normal", "read_only"):
+        return
+    old = _db_mode_announced
+    _db_mode_announced = current
+    if current == "read_only":
+        log.warning(  # noqa: F821
+            f"memory: memory.db is now READ-ONLY after {_DB_WRITE_FAIL_THRESHOLD} "
+            f"write failures (during {op}); memory_set, memory_retag, to-do "
+            "edits and to-do row renewals are refused until a write succeeds "
+            "again (the recovery probe tries every 5 minutes); forgets, purges, "
+            "archiving, links and embeddings still write"
+        )
+    else:
+        log.info(  # noqa: F821
+            f"memory: memory.db is writable again (noticed during {op})"
+        )
+    event.fire("ai_memory_mode_changed", old_mode=old, new_mode=current)  # noqa: F821
+
+
 async def _memory_set_db(
     key_norm: str,
     value_norm: str,
@@ -1666,17 +2034,27 @@ async def _memory_set_db(
     expires_at: str | None,
     owner_norm: str = "",
 ) -> bool:
-    """Async wrapper around _memory_set_db_sync to keep writes off the event loop."""
-    return _memory_set_db_sync(
-        key_norm,
-        value_norm,
-        scope_norm,
-        tags_raw,
-        tags_search,
-        now_iso,
-        expires_at,
-        owner_norm,
-    )
+    """Async wrapper around _memory_set_db_sync; reports a switch to read-only mode."""
+    mode_before = _db_mode
+    err = None
+    ok = False
+    try:
+        ok = _memory_set_db_sync(
+            key_norm,
+            value_norm,
+            scope_norm,
+            tags_raw,
+            tags_search,
+            now_iso,
+            expires_at,
+            owner_norm,
+        )
+    except Exception as exc:
+        err = exc
+    await _report_db_mode_switch(mode_before, "set")
+    if err is not None:
+        raise err
+    return ok
 
 
 async def _memory_key_exists_db(key_norm: str) -> bool:
@@ -1684,26 +2062,80 @@ async def _memory_key_exists_db(key_norm: str) -> bool:
     return _memory_key_exists_db_sync(key_norm)
 
 
-async def _memory_get_db(key_norm: str) -> tuple[str, dict[str, Any] | None]:
-    """Async wrapper for _memory_get_db_sync handling DB access in a thread."""
-    return _memory_get_db_sync(key_norm)
+async def _memory_get_db(
+    key_norm: str, touch: bool = True, readers: list[str] | None = None
+) -> tuple[str, dict[str, Any] | None]:
+    """Async wrapper for _memory_get_db_sync (readers=None: internal read)."""
+    return _memory_get_db_sync(key_norm, touch, readers)
 
 
 async def _memory_search_db(
-    query: str, limit: int, query_vec: list[float] | None = None
+    query: str,
+    limit: int,
+    query_vec: list[float] | None = None,
+    blend_w: int = 50,
+    sim_threshold: float = 0.7,
 ) -> list[dict[str, Any]]:
-    """Async wrapper that runs _memory_search_db_sync without blocking."""
-    return _memory_search_db_sync(query, limit, query_vec)
+    """Async wrapper that runs _memory_search_db_sync and logs failed FTS variants.
+
+    At most one warning per hour; it reports how many failures were
+    suppressed since the previous one. A variant can be invalid FTS5 (the raw
+    variant of a query with stray punctuation, for example; it runs only when
+    the earlier variants return fewer rows than the limit), and a broken
+    index fails every variant, so an unthrottled warning could fire on many
+    searches. The first failure after a restart is always logged.
+    """
+    errors: list[str] = []
+    rows = _memory_search_db_sync(query, limit, query_vec, blend_w, sim_threshold, errors)
+    if errors:
+        now_m = time.monotonic()
+        if now_m - _FTS_VARIANT_LOG["last"] < 3600:
+            _FTS_VARIANT_LOG["suppressed"] += len(errors)
+        else:
+            suppressed = int(_FTS_VARIANT_LOG["suppressed"])
+            _FTS_VARIANT_LOG["last"] = now_m
+            # Only errors[0] is logged; this search's other failed variants
+            # count toward the next warning.
+            _FTS_VARIANT_LOG["suppressed"] = len(errors) - 1
+            note = f" ({suppressed} more suppressed since the last warning)" if suppressed else ""
+            log.warning(f"FTS variant failed: {errors[0]}{note}")  # noqa: F821
+    return rows
 
 
 async def _memory_forget_db(key_norm: str) -> int:
-    """Async wrapper for _memory_forget_db_sync."""
-    return _memory_forget_db_sync(key_norm)
+    """Async wrapper for _memory_forget_db_sync; reports vector-delete problems."""
+    deleted, _vec_deleted, vec_problem = _memory_forget_db_sync(key_norm)
+    if vec_problem and deleted:
+        _log_vec_problem("forget", vec_problem, deleted)
+    return deleted
 
 
-async def _memory_purge_expired_db(grace_days: int = 0) -> int:
-    """Async wrapper for the purge helper supporting a grace window."""
-    return _memory_purge_expired_db_sync(grace_days)
+async def _memory_retag_db(
+    key_norm: str,
+    add_tokens: list[str],
+    readers: list[str] | None,
+    new_expires_at: str | None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Async wrapper for _memory_retag_db_sync; reports a switch to read-only mode."""
+    mode_before = _db_mode
+    err = None
+    result = ("error", None)
+    try:
+        result = _memory_retag_db_sync(key_norm, add_tokens, readers, new_expires_at)
+    except Exception as exc:
+        err = exc
+    await _report_db_mode_switch(mode_before, "retag")
+    if err is not None:
+        raise err
+    return result
+
+
+async def _memory_purge_expired_db(grace_days: int = 0) -> tuple[int, int]:
+    """Async wrapper for the purge helper; returns (rows_removed, vectors_removed)."""
+    removed, vec_deleted, vec_problem = _memory_purge_expired_db_sync(grace_days)
+    if vec_problem and removed:
+        _log_vec_problem("purge_expired", vec_problem, removed)
+    return removed, vec_deleted
 
 
 async def _memory_reindex_fts_db() -> tuple[int, int]:
@@ -1864,8 +2296,10 @@ async def memory_set(
       owner:
         name: Owner
         description: >-
-          Person slug who owns this memory (QS-5 isolation).
-          Auto-resolved from identity confidence when empty.
+          Person slug, or comma-separated slugs, who owns this memory (QS-5
+          isolation). When empty: shared and module scopes get no owner, an
+          existing row keeps its owner, and a new key is resolved from
+          identity confidence.
         default: ""
         example: "your_name"
         selector:
@@ -1910,18 +2344,40 @@ async def memory_set(
     try:
         scope_norm = ("" if scope is None else str(scope).strip()).lower() or "user"
 
-        # ── QS-5: resolve owner with dual-mode safety ──
-        owner_slug, certain = resolve_memory_owner_with_confidence(owner, scope_norm)
-        if not certain and scope_norm == "user":
-            return {
-                "status": "identity_uncertain",
-                "op": "set",
-                "key": _normalize_key(key),
-                "candidates": list(get_person_slugs()),
-                "message": "Cannot determine who is speaking. "
-                "Please confirm your identity.",
-            }
-        owner_norm = owner_slug
+        # ── Existing row (internal read: no access check, no bump) ──
+        _existing_status, existing = await _memory_get_db(key_norm, False, None)
+        key_exists = existing is not None
+
+        # ── QS-5: owner, first matching rule wins ──
+        #   a) explicit owner  b) shared/module scope → ''  c) existing row keeps
+        #   its owner  d) new key → resolved owner (refused when uncertain)
+        explicit_owner = normalize_owner(owner)
+        if explicit_owner:
+            owner_norm = explicit_owner
+        elif scope_norm in _SHARED_SCOPES or scope_norm in _MODULE_SCOPES:
+            owner_norm = ""
+        elif key_exists:
+            owner_norm = str(existing.get("owner") or "")
+        else:
+            owner_slug, certain = resolve_memory_owner_with_confidence("", scope_norm)
+            if not certain and scope_norm == "user":
+                _set_result(
+                    "refused",
+                    op="set",
+                    key=key_norm,
+                    scope=scope_norm,
+                    error="identity_uncertain",
+                )
+                _warn_identity_uncertain(key_norm)
+                return {
+                    "status": "identity_uncertain",
+                    "op": "set",
+                    "key": key_norm,
+                    "candidates": list(get_person_slugs()),
+                    "message": "Cannot determine who is speaking. "
+                    "Please confirm your identity.",
+                }
+            owner_norm = owner_slug
 
         value_norm = _normalize_value(value)
         tags_raw = _normalize_value(tags) if tags else _normalize_value(key)
@@ -1934,8 +2390,6 @@ async def memory_set(
             if expiration_days_i
             else None
         )
-
-        key_exists = await _memory_key_exists_db(key_norm)
 
         # Skip duplicate-tag check when force_new — caller expects overlap
         duplicate_matches: list[tuple[dict[str, Any], float]] = []
@@ -1962,7 +2416,7 @@ async def memory_set(
                 key=key_norm,
                 tags=tags_raw,
                 error="duplicate_tags",
-                matches=duplicate_options,
+                match_keys=_match_keys(duplicate_options),
             )
             log.debug("memory_set: duplicate tags detected, refusing to overwrite")  # noqa: F821
             return {
@@ -1986,11 +2440,12 @@ async def memory_set(
         )
 
         if not ok_db:
+            _set_result("error", op="set", key=key_norm, error="read_only")
             return {
                 "status": "error",
                 "op": "set",
                 "key": key_norm,
-                "error": "memory_set_db returned False",
+                "error": "read_only",
             }
 
         # Auto-link: persist relationships from tag overlap
@@ -2004,8 +2459,10 @@ async def memory_set(
             except Exception as link_err:
                 log.warning(f"memory_set auto_link failed (non-fatal): {link_err}")  # noqa: F821
 
+        # Sensor carries a hash and length, not the value (recorder copies)
         result_details: dict[str, Any] = {
-            "value": value_norm,
+            "value_sha12": _value_sha12(value_norm),
+            "value_len": _value_len(value_norm),
             "scope": scope_norm,
             "tags": tags_raw,
             "expires_at": expires_at,
@@ -2014,7 +2471,7 @@ async def memory_set(
             "owner": owner_norm,
         }
         if forced_duplicate_override:
-            result_details["duplicate_matches"] = duplicate_options
+            result_details["duplicate_match_keys"] = _match_keys(duplicate_options)
 
         _set_result("ok", op="set", key=key_norm, **result_details)
 
@@ -2044,7 +2501,7 @@ async def memory_get(key: str, owner: str = ""):
     """
     yaml
     name: Memory Get
-    description: Get a memory entry by key, updating last_used_at; returns `ambiguous` when similar suggestions exist and `status=expired` with the stored payload so callers can reuse it when the record has expired. Returns `restricted` if the entry belongs to another user.
+    description: Get a memory entry by key, updating last_used_at when the caller may read the value; returns `ambiguous` when similar suggestions exist and `status=expired` with the stored payload so callers can reuse it when the record has expired. Returns `restricted` if the entry belongs to another user.
     fields:
       key:
         name: Key
@@ -2077,18 +2534,35 @@ async def memory_get(key: str, owner: str = ""):
         }
 
     try:
-        status, payload = await _memory_get_db(key_norm)
+        # QS-5 Tier B: the executor checks readability before expiry and
+        # bumps last_used_at only for a readable, unexpired row.
+        readers = _readers_for(owner)
+        status, payload = await _memory_get_db(key_norm, True, readers)
     except Exception as e:
         log.error(f"memory_get failed: {e}")  # noqa: F821
         _set_result("error", op="get", key=key_norm, error=str(e))
         return {"status": "error", "op": "get", "key": key_norm, "error": str(e)}
+
+    if status == "hidden":
+        hidden = payload or {}
+        restricted_res = {
+            "status": "restricted",
+            "op": "get",
+            "key": hidden.get("key", key_norm),
+            "scope": hidden.get("scope", ""),
+            "tags": hidden.get("tags", ""),
+            "owner": hidden.get("owner", ""),
+            "restricted": True,
+        }
+        _set_result("restricted", **restricted_res)
+        return restricted_res
 
     if status == "expired":
         payload = payload or {"key": key_norm}
         attrs: dict[str, Any] = {**payload, "expired": True}
         if "error" not in attrs:
             attrs["error"] = "expired"
-        _set_result("expired", op="get", **attrs)
+        _set_result("expired", op="get", **_sensor_row_attrs(attrs))
         return {"status": "expired", "op": "get", **attrs}
 
     if status == "not_found":
@@ -2101,7 +2575,7 @@ async def memory_get(key: str, owner: str = ""):
             op="get",
             key=key_norm,
             error=error_code,
-            matches=matches,
+            match_keys=_match_keys(matches),
         )
         return {
             "status": "error",
@@ -2112,26 +2586,7 @@ async def memory_get(key: str, owner: str = ""):
         }
 
     res = payload or {}
-
-    # ── QS-5: Tier B access check ──
-    row_owner = res.get("owner", "")
-    row_scope = res.get("scope", "")
-    requesting_user = resolve_memory_owner(owner, row_scope)
-    access = _check_access(row_owner, row_scope, requesting_user)
-    if access == "restricted":
-        restricted_res = {
-            "status": "restricted",
-            "op": "get",
-            "key": res.get("key", key_norm),
-            "scope": row_scope,
-            "tags": res.get("tags", ""),
-            "owner": row_owner,
-            "restricted": True,
-        }
-        _set_result("restricted", op="get", **restricted_res)
-        return restricted_res
-
-    _set_result("ok", op="get", **res)
+    _set_result("ok", op="get", **_sensor_row_attrs(res))
     return {"status": "ok", "op": "get", **res}
 
 
@@ -2197,15 +2652,23 @@ async def memory_search(
     if lim > SEARCH_LIMIT_MAX:
         lim = SEARCH_LIMIT_MAX
 
-    # Generate query embedding for blended search if vec0 is available
+    # Generate query embedding for blended search if vec0 is available.
+    # The helpers are read here: the search executor cannot read state (AP-71).
     query_vec = None
+    blend_w = 50
+    sim_threshold = 0.7
     if _VEC_AVAILABLE:
         try:
             raw_w = state.get("input_number.ai_semantic_blend_weight")  # noqa: F821
             blend_w = int(float(raw_w)) if raw_w not in (None, "unknown", "unavailable") else 50
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, NameError):
             blend_w = 50
         if blend_w > 0:
+            try:
+                raw_t = state.get("input_number.ai_semantic_similarity_threshold")  # noqa: F821
+                sim_threshold = float(raw_t) if raw_t not in (None, "unknown", "unavailable") else 0.7
+            except (TypeError, ValueError, NameError):
+                sim_threshold = 0.7
             try:
                 embed_result = await _call_llm_direct_embed(query)
                 if isinstance(embed_result, dict) and embed_result.get("status") == "ok":
@@ -2214,7 +2677,13 @@ async def memory_search(
                 pass  # Non-blocking: fall back to FTS5-only
 
     try:
-        results = await _memory_search_db(query, lim, query_vec=query_vec)
+        results = await _memory_search_db(
+            query,
+            lim,
+            query_vec=query_vec,
+            blend_w=blend_w,
+            sim_threshold=sim_threshold,
+        )
     except Exception as e:
         log.error(f"memory_search failed: {e}")  # noqa: F821
         _set_result("error", op="search", query=query, error=str(e))
@@ -2263,13 +2732,15 @@ async def memory_search(
     all_results = results + related_entries
 
     # ── QS-5: Tier B post-filter ──
-    requesting_user = resolve_memory_owner(owner, "user")
+    readers = _readers_for(owner)
+    session_readers = None if normalize_owner(owner) else session_people()
     filtered: list[dict[str, Any]] = []
     for r in all_results:
         row_owner = r.get("owner", "")
         row_scope = r.get("scope", "")
-        access = _check_access(row_owner, row_scope, requesting_user)
-        if access == "restricted":
+        if not _can_read(row_owner, row_scope, readers) or _session_summary_blocked(
+            r.get("key", ""), row_owner, row_scope, session_readers
+        ):
             filtered.append({
                 "key": r.get("key", ""),
                 "value": "[restricted]",
@@ -2308,7 +2779,7 @@ async def memory_forget(key: str, owner: str = ""):
     """
     yaml
     name: Memory Forget
-    description: Delete a memory entry by key and remove it from the FTS index; returns `ambiguous` when nothing is removed but suggestions exist. Refuses to delete entries owned by another user.
+    description: Delete a memory entry by key and remove it from the FTS index; returns `ambiguous` when nothing is removed but suggestions exist. Refuses to delete private (user-scope) entries owned by another user.
     fields:
       key:
         name: Key
@@ -2340,26 +2811,24 @@ async def memory_forget(key: str, owner: str = ""):
             "error": "key_missing",
         }
 
-    # ── QS-5: ownership check before delete ──
+    # ── QS-5: read check before delete (no last_used_at bump) ──
+    readers = _readers_for(owner)
     try:
-        _, existing = await _memory_get_db(key_norm)
+        pre_status, existing = await _memory_get_db(key_norm, False, readers)
     except Exception:
-        existing = None
-    if existing:
-        row_owner = existing.get("owner", "")
-        row_scope = existing.get("scope", "")
-        requesting_user = resolve_memory_owner(owner, row_scope)
-        if row_owner and row_owner != requesting_user:
-            _set_result(
-                "error", op="forget", key=key_norm, error="not_owner"
-            )
-            return {
-                "status": "error",
-                "op": "forget",
-                "key": key_norm,
-                "error": "not_owner",
-                "owner": row_owner,
-            }
+        pre_status, existing = "error", None
+    if pre_status == "hidden":
+        row_owner = (existing or {}).get("owner", "")
+        _set_result(
+            "error", op="forget", key=key_norm, error="not_owner"
+        )
+        return {
+            "status": "error",
+            "op": "forget",
+            "key": key_norm,
+            "error": "not_owner",
+            "owner": row_owner,
+        }
 
     try:
         deleted = await _memory_forget_db(key_norm)
@@ -2378,7 +2847,7 @@ async def memory_forget(key: str, owner: str = ""):
             op="forget",
             key=key_norm,
             error=error_code,
-            matches=matches,
+            match_keys=_match_keys(matches),
         )
         return {
             "status": "error",
@@ -2390,6 +2859,138 @@ async def memory_forget(key: str, owner: str = ""):
 
     _set_result("ok", op="forget", key=key_norm, deleted=deleted)
     return {"status": "ok", "op": "forget", "key": key_norm, "deleted": deleted}
+
+
+@service(supports_response="only")  # noqa: F821
+async def memory_retag(
+    key: str,
+    add_tags: str = "",
+    extend_days: int = 0,
+    owner: str = "",
+    internal: bool = False,
+):
+    """
+    yaml
+    name: Memory Retag
+    description: >-
+      Add tags to an existing memory entry in place. Only the tags change, plus
+      the expiry when extend_days is set: the value, scope, owner, created_at,
+      last_used_at, vector and links stay as they are, and existing tags are
+      never removed or reordered. Refuses entries the requester may not read
+      (QS-5). Works on expired entries and keeps them expired.
+    fields:
+      key:
+        name: Key
+        description: Key of the entry to retag.
+        required: true
+        example: "car_parking_slot"
+        selector:
+          text:
+      add_tags:
+        name: Add tags
+        description: Space-separated tags to add; existing tags are kept.
+        required: true
+        example: "summarized"
+        selector:
+          text:
+      extend_days:
+        name: Extend (days)
+        description: 0 keeps the current expiry; N sets it to now + N days.
+        default: 0
+        example: 0
+        selector:
+          number:
+            min: 0
+            max: 3650
+            mode: box
+      owner:
+        name: Owner
+        description: >-
+          Requesting user slug (QS-5). Auto-resolved when empty.
+        default: ""
+        selector:
+          text:
+      internal:
+        name: Internal
+        description: >-
+          Module or maintenance call; skips the per-person read check.
+          Never forward it from an LLM tool.
+        default: false
+        selector:
+          boolean:
+    """
+    # Returns: {status, op, key, tags?, expires_at?, changed?, error?, owner?}
+    if _is_test_mode():
+        log.info("memory [TEST]: would retag key=%s", key)  # noqa: F821
+        return {"status": "test_mode_skip"}
+
+    key_norm = _normalize_key(key)
+    add_tokens = [t for t in str(add_tags or "").split() if t]
+    if not key_norm or not add_tokens:
+        _set_result(
+            "error", op="retag", key=key_norm or "", error="key_or_tags_missing"
+        )
+        return {
+            "status": "error",
+            "op": "retag",
+            "key": key_norm or "",
+            "error": "key_or_tags_missing",
+        }
+
+    try:
+        ext = int(float(extend_days))
+    except (TypeError, ValueError):
+        ext = 0
+    if ext < 0:
+        ext = 0
+    if ext > EXPIRATION_MAX_DAYS:
+        ext = EXPIRATION_MAX_DAYS
+    new_expires_at = (
+        (datetime.now(UTC) + timedelta(days=ext)).isoformat() if ext > 0 else None
+    )
+
+    try:
+        readers = None if _parse_bool(internal, False) else _readers_for(owner)
+        status, info = await _memory_retag_db(key_norm, add_tokens, readers, new_expires_at)
+    except Exception as e:
+        log.error(f"memory_retag failed: {e}")  # noqa: F821
+        _set_result("error", op="retag", key=key_norm, error=str(e))
+        return {"status": "error", "op": "retag", "key": key_norm, "error": str(e)}
+
+    if status == "ok" and info is not None:
+        tags_after = info.get("tags", "")
+        expires_after = info.get("expires_at")
+        changed = bool(info.get("changed"))
+        _set_result(
+            "ok",
+            op="retag",
+            key=key_norm,
+            tags=tags_after,
+            expires_at=expires_after,
+            changed=changed,
+        )
+        return {
+            "status": "ok",
+            "op": "retag",
+            "key": key_norm,
+            "tags": tags_after,
+            "expires_at": expires_after,
+            "changed": changed,
+        }
+
+    if status == "hidden":
+        _set_result("error", op="retag", key=key_norm, error="not_owner")
+        return {
+            "status": "error",
+            "op": "retag",
+            "key": key_norm,
+            "error": "not_owner",
+            "owner": (info or {}).get("owner", ""),
+        }
+
+    error_code = status if status in ("not_found", "read_only") else "error"
+    _set_result("error", op="retag", key=key_norm, error=error_code)
+    return {"status": "error", "op": "retag", "key": key_norm, "error": error_code}
 
 
 @service(supports_response="only")  # noqa: F821
@@ -2450,13 +3051,15 @@ async def memory_related(key: str, limit: int = 10, depth: int = 1, owner: str =
         results = await _memory_related_db(key_norm, lim, dep)
 
         # ── QS-5: Tier B post-filter ──
-        requesting_user = resolve_memory_owner(owner, "user")
+        readers = _readers_for(owner)
+        session_readers = None if normalize_owner(owner) else session_people()
         filtered: list[dict[str, Any]] = []
         for r in results:
             row_owner = r.get("owner", "")
             row_scope = r.get("scope", "")
-            access = _check_access(row_owner, row_scope, requesting_user)
-            if access == "restricted":
+            if not _can_read(row_owner, row_scope, readers) or _session_summary_blocked(
+                r.get("key", ""), row_owner, row_scope, session_readers
+            ):
                 filtered.append({
                     "key": r.get("key", ""),
                     "value": "[restricted]",
@@ -2680,7 +3283,7 @@ async def memory_purge_expired(grace_days: int | None = None):
     """
     yaml
     name: Memory Purge Expired
-    description: Remove expired rows older than the provided grace period; manual calls default to 0 days while daily housekeeping uses HOUSEKEEPING_GRACE_DAYS.
+    description: Remove expired rows (and their vectors) older than the provided grace period; manual calls default to 0 days while daily housekeeping uses HOUSEKEEPING_GRACE_DAYS.
     fields:
       grace_days:
         name: Grace Days
@@ -2709,7 +3312,7 @@ async def memory_purge_expired(grace_days: int | None = None):
         grace = HOUSEKEEPING_GRACE_MAX_DAYS
 
     try:
-        removed = await _memory_purge_expired_db(grace)
+        removed, vec_removed = await _memory_purge_expired_db(grace)
     except Exception as e:
         log.error(f"memory_purge_expired failed: {e}")  # noqa: F821
         _set_result("error", op="purge_expired", grace_days=grace, error=str(e))
@@ -2720,12 +3323,19 @@ async def memory_purge_expired(grace_days: int | None = None):
             "error": str(e),
         }
 
-    _set_result("ok", op="purge_expired", grace_days=grace, removed=removed)
+    _set_result(
+        "ok",
+        op="purge_expired",
+        grace_days=grace,
+        removed=removed,
+        vec_removed=vec_removed,
+    )
     return {
         "status": "ok",
         "op": "purge_expired",
         "grace_days": grace,
         "removed": removed,
+        "vec_removed": vec_removed,
     }
 
 
@@ -2767,13 +3377,13 @@ async def memory_health_check():
       thresholds, and fire ai_memory_threshold_exceeded event if limits are breached.
       Update sensor.memory_result with all metrics.
     """
+    global _VEC_AVAILABLE, _VEC_DIMENSIONS  # first in the body (AP-70)
     if _is_test_mode():
         log.info("memory [TEST]: would run health check")  # noqa: F821
         return {"status": "test_mode_skip"}
 
     _ensure_result_entity_name(force=True)
     # ── Initialize sqlite-vec flag (must run outside @pyscript_compile) ──
-    global _VEC_AVAILABLE, _VEC_DIMENSIONS
     try:
         dim_val = state.get("input_number.ai_embedding_dimensions")  # noqa: F821
         _VEC_DIMENSIONS = int(float(dim_val)) if dim_val not in (None, "unknown", "unavailable") else 512
@@ -2951,15 +3561,18 @@ def _db_recovery_probe_sync() -> bool:
 
 @time_trigger("cron(*/5 * * * *)")  # noqa: F821
 async def _memory_recovery_probe():
-    """When in read_only mode, attempt a test write every 5 min to promote back."""
+    """When in read_only mode, attempt a test write every 5 min to promote back.
+
+    The return to normal is announced by _report_db_mode_switch, against the
+    last announced mode, like every other write.
+    """
     if _db_mode != "read_only":
         return
     ok = await _db_recovery_probe_sync()
     if ok:
         transition = _track_write_success()
         if transition:
-            log.info("memory: recovery probe succeeded — promoted back to normal")  # noqa: F821
-            event.fire("ai_memory_mode_changed", old_mode="read_only", new_mode="normal")  # noqa: F821
+            await _report_db_mode_switch("read_only", "recovery probe")
     else:
         log.debug("memory: recovery probe failed — staying in read_only mode")  # noqa: F821
 
@@ -2976,12 +3589,14 @@ def _memory_archive_db_sync(
 ) -> dict[str, Any]:
     """Move the coldest unprotected entries from mem to mem_archive.
 
-    Returns {archived, before_count, after_count, target_count, protected_skipped, dry_run}.
+    Returns {archived, before_count, after_count, target_count, protected_skipped, dry_run};
+    an archive that moved rows also reports vec_removed and vec_problem.
     """
     for attempt in range(2):
         try:
             _ensure_db_once(force=attempt == 1)
-            with closing(_get_db_connection()) as conn:
+            conn, vec_err = _get_db_connection_vec()
+            with closing(conn):
                 cur = conn.cursor()
                 cur.execute("SELECT COUNT(*) FROM mem")
                 before_count = cur.fetchone()[0]
@@ -3078,13 +3693,8 @@ def _memory_archive_db_sync(
 
                 placeholders = ",".join("?" * len(ids))
                 cur.execute(f"DELETE FROM mem WHERE id IN ({placeholders})", ids)
-                # Clean vec entries (best-effort, vec0 may not be loaded)
-                if keys:
-                    try:
-                        key_ph = ",".join("?" * len(keys))
-                        cur.execute(f"DELETE FROM mem_vec WHERE key IN ({key_ph})", keys)
-                    except sqlite3.OperationalError:
-                        pass
+                # Vectors of the archived keys, same transaction (never raises)
+                vec_deleted, vec_problem = _vec_delete_keys(conn, vec_err, keys)
                 # Clean relationship entries
                 if keys:
                     key_ph = ",".join("?" * len(keys))
@@ -3103,6 +3713,8 @@ def _memory_archive_db_sync(
                     "target_count": target_count,
                     "protected_skipped": protected_skipped,
                     "dry_run": False,
+                    "vec_removed": vec_deleted,
+                    "vec_problem": vec_problem,
                 }
         except sqlite3.OperationalError:
             _reset_db_ready()
@@ -3163,6 +3775,8 @@ async def memory_archive(dry_run: bool = False):
 
     try:
         result = _memory_archive_db_sync(target_count, protection_tags, recency_days, bool(dry_run))
+        if result.get("vec_problem") and result.get("archived"):
+            _log_vec_problem("archive", result["vec_problem"], result["archived"])
         result["status"] = "ok"
         result["op"] = "archive"
         log.info(  # noqa: F821
@@ -3645,7 +4259,8 @@ async def memory_edit():
     scope = (state.get("input_text.ai_memory_edit_scope") or "household").strip()  # noqa: F821
     if not key:
         return {"status": "error", "op": "edit", "error": "key_empty"}
-    return await memory_set(key=key, value=value, scope=scope, tags=tags)
+    # Operator write from the dashboard: always lands (no duplicate_tags refusal)
+    return await memory_set(key=key, value=value, scope=scope, tags=tags, force_new=True)
 
 
 @service(supports_response="only")  # noqa: F821
@@ -3744,14 +4359,29 @@ async def memory_embed(key: str) -> dict[str, Any]:
     if not _VEC_AVAILABLE:
         return {"status": "error", "error": "vec0_not_available"}
 
-    # Fetch the memory entry
-    result = await memory_get(key=key)
-    if result.get("status") != "ok":
-        return {"status": "error", "error": "memory_not_found", "key": key}
+    # Fetch the row directly: a maintenance read with no access check and no
+    # last_used_at bump. Try the key as given, then its normalized form
+    # (stored keys such as '_schema:qs5_backfill' do not survive normalizing).
+    try:
+        status, row = await _memory_get_db(key, False, None)
+        if status == "not_found":
+            key_n = _normalize_key(key)
+            if key_n and key_n != key:
+                status, row = await _memory_get_db(key_n, False, None)
+    except Exception as exc:
+        log.error("memory_embed: read failed for key=%s: %s", key, exc)  # noqa: F821
+        return {"status": "error", "error": str(exc), "key": key}
+    if status != "ok" or not row:
+        return {
+            "status": "error",
+            "error": "memory_not_found" if status == "not_found" else status,
+            "key": key,
+        }
+    store_key = row["key"]
 
     # Build embedding input: tags + value
-    tags = result.get("tags", "")
-    value = result.get("value", "")
+    tags = row.get("tags", "") or ""
+    value = row.get("value", "") or ""
     embed_text = f"{tags} {value}".strip()
     if not embed_text:
         return {"status": "error", "error": "empty_content", "key": key}
@@ -3765,17 +4395,17 @@ async def memory_embed(key: str) -> dict[str, Any]:
     embedding = embed_result["embedding"]
     vec_bytes = struct.pack(f"<{len(embedding)}f", *embedding)
 
-    # Store in mem_vec
+    # Store in mem_vec under the row's own key
     def _store_sync():
         _ensure_db_once()
         with closing(_get_db_connection()) as conn:
             conn.enable_load_extension(True)
             conn.load_extension(VEC0_PATH)
             # Delete existing vector if present, then insert
-            conn.execute("DELETE FROM mem_vec WHERE key = ?", (key,))
+            conn.execute("DELETE FROM mem_vec WHERE key = ?", (store_key,))
             conn.execute(
                 "INSERT INTO mem_vec(key, embedding) VALUES (?, ?)",
-                (key, vec_bytes),
+                (store_key, vec_bytes),
             )
             conn.commit()
 
@@ -3785,10 +4415,10 @@ async def memory_embed(key: str) -> dict[str, Any]:
         log.error("memory_embed: store failed for key=%s: %s", key, exc)  # noqa: F821
         return {"status": "error", "error": str(exc), "key": key}
 
-    _set_result("ok", op="embed", key=key, dimensions=len(embedding))
+    _set_result("ok", op="embed", key=store_key, dimensions=len(embedding))
     return {
         "status": "ok",
-        "key": key,
+        "key": store_key,
         "dimensions": len(embedding),
         "tokens_used": embed_result.get("tokens_used", 0),
     }
@@ -3803,9 +4433,10 @@ async def memory_embed_batch(
     yaml
     name: Memory Embed Batch
     description: >-
-      Embed all memory entries that are missing vectors. Called by the nightly
-      embedding blueprint. If ai_embedding_reindex_needed is ON, drops and
-      recreates mem_vec first.
+      Embed agent-facing memory entries that are missing vectors. System and
+      music scopes, expired entries and module runtime families are skipped.
+      Called by the nightly embedding blueprint. If ai_embedding_reindex_needed
+      is ON, drops and recreates mem_vec first.
     fields:
       batch_size:
         name: Batch Size
@@ -3823,6 +4454,7 @@ async def memory_embed_batch(
         selector:
           text:
     """
+    global _VEC_DIMENSIONS  # first in the body (AP-70); only the reindex path assigns it
     if _is_test_mode():
         log.info("memory [TEST]: would embed batch (size=%d scope=%s)", batch_size, scope)  # noqa: F821
         return {"status": "test_mode_skip"}
@@ -3865,7 +4497,6 @@ async def memory_embed_batch(
     if reindex:
         try:
             # Re-read dimensions in case they changed
-            global _VEC_DIMENSIONS
             try:
                 dim_val = state.get("input_number.ai_embedding_dimensions")  # noqa: F821
                 _VEC_DIMENSIONS = int(float(dim_val)) if dim_val not in (None, "unknown", "unavailable") else 512
@@ -3876,18 +4507,26 @@ async def memory_embed_batch(
         except Exception as exc:
             return {"status": "error", "error": f"reindex_failed: {exc}"}
 
-    # Find keys missing vectors
+    # Find agent-facing keys missing vectors: module scopes (system/music),
+    # expired rows and NON_AGENT_KEY_PREFIXES families are never selected.
     def _find_unembedded_sync():
         _ensure_db_once()
         with closing(_get_db_connection()) as conn:
             conn.enable_load_extension(True)
             conn.load_extension(VEC0_PATH)
-            query = """
+            module_ph = ",".join(["?"] * len(_MODULE_SCOPES))
+            non_agent_sql, non_agent_params = _non_agent_key_clause("m.key")
+            query = f"""
                 SELECT m.key FROM mem AS m
                 LEFT JOIN mem_vec AS v ON m.key = v.key
                 WHERE v.key IS NULL
+                  AND m.scope NOT IN ({module_ph})
+                  AND (m.expires_at IS NULL OR m.expires_at > ?)
             """
-            params: list[Any] = []
+            params: list[Any] = list(_MODULE_SCOPES) + [_utcnow_iso()]
+            if non_agent_sql:
+                query += " AND (" + non_agent_sql + ")"
+                params.extend(non_agent_params)
             if scope and scope != "all":
                 query += " AND m.scope = ?"
                 params.append(scope)
@@ -3965,6 +4604,9 @@ async def memory_semantic_search(
     description: >-
       Pure semantic (vector similarity) search against mem_vec.
       Does NOT blend with FTS5 — use memory_search for blended results.
+      Rows the active user may not read (another person's private rows)
+      are left out entirely; results carry owner. There is no owner
+      field: the requester is always the active user (Tier B).
     fields:
       query:
         name: Query
@@ -4011,6 +4653,14 @@ async def memory_semantic_search(
 
     query_vec = embed_result["embedding"]
 
+    # QS-5 Tier B: the nightly batch embeds both people's rows, so a hit the
+    # requester may not read is left out entirely: no key, tags, owner or
+    # similarity of it is returned (R9, user decision 2026-11-03). The KNN
+    # fetches 4x the limit, so hidden hits rarely shrink the result: only
+    # when more than 3x the limit of the nearest vectors are hidden rows or
+    # orphan vectors.
+    readers = _readers_for("")
+
     # KNN search
     def _search_sync():
         _ensure_db_once()
@@ -4026,7 +4676,7 @@ async def memory_semantic_search(
                   AND k = ?
                 ORDER BY v.distance
                 """,
-                (vec_bytes, lim * 2),
+                (vec_bytes, lim * 4),
             ).fetchall()
 
             results = []
@@ -4038,17 +4688,20 @@ async def memory_semantic_search(
                 # Fetch full memory entry
                 mem_row = conn.execute(
                     """
-                    SELECT key, value, scope, tags, created_at, last_used_at, expires_at
+                    SELECT key, value, scope, tags, owner, created_at, last_used_at, expires_at
                     FROM mem WHERE key = ?
                     """,
                     (row["key"],),
                 ).fetchone()
+                if mem_row and not _can_read(mem_row["owner"] or "", mem_row["scope"] or "", readers):
+                    continue
                 if mem_row:
                     results.append({
                         "key": mem_row["key"],
                         "value": mem_row["value"],
                         "scope": mem_row["scope"],
                         "tags": mem_row["tags"],
+                        "owner": mem_row["owner"] or "",
                         "created_at": mem_row["created_at"],
                         "last_used_at": mem_row["last_used_at"],
                         "expires_at": mem_row["expires_at"],
@@ -4123,6 +4776,9 @@ async def memory_context_refresh():
       - input_number.ai_memory_context_mood_limit  (default 1)
       - input_number.ai_memory_context_max_chars  (default 80, 0 = no truncation)
     """
+    # Each agent's own past sessions with this person (separate sensor)
+    await _session_memory_update()
+
     # ── Option D: master toggle ──────────────────────────────────────
     enabled = _read_ctx_helper_bool(
         "input_boolean.ai_memory_context_enabled", True
@@ -4219,10 +4875,155 @@ async def memory_context_force_refresh():
     return {"status": "ok", "op": "memory_context_force_refresh"}
 
 
+# ── Session Memory: each agent's own past sessions with this person ─────────
+#
+# 2026-12-06. Publishes sensor.ai_session_memory with one attribute per agent
+# (from the "conversation summary <agent>" tag) holding that agent's latest
+# session summaries with the person(s) the current conversation belongs to
+# (shared_utils.session_people). Each agent's prompt reads only its own
+# attribute, so Portuondo recalls his sessions with you and nobody else sees
+# them. Only private (scope user) summaries the readers may read are used;
+# legacy ownerless rows are not (speaker unknown). Empty when the house can't
+# tell who is speaking and the user chose not to save or recall.
+# Refreshed with memory_context_refresh (startup, every 15 min, and at every
+# handoff via memory_context_force_refresh), after each new session summary,
+# and at once when who is home or the settings change.
+
+SESSION_MEMORY_ENTITY = "sensor.ai_session_memory"
+
+
+@pyscript_executor  # noqa: F821
+def _session_summaries_sync(readers: list, limit: int, now_iso: str) -> dict:
+    """Latest readable session summaries per agent (sync).
+
+    Returns {agent: [[created_at, value], ...]}, newest first, at most
+    `limit` per agent.
+    """
+    out = {}
+    if not readers or limit <= 0:
+        return out
+    try:
+        _ensure_db_once()
+        with closing(_get_db_connection()) as conn:
+            rows = conn.execute(
+                "SELECT value, tags, scope, owner, created_at FROM mem "
+                "WHERE substr(key, 1, 19) = 'convsensor_summary_' "
+                "AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?) "
+                "ORDER BY created_at DESC LIMIT 500",
+                (now_iso,),
+            ).fetchall()
+    except Exception:
+        return out
+    for r in rows:
+        scope = str(r["scope"] or "").strip().lower()
+        owner = str(r["owner"] or "").strip()
+        if scope != "user" or not owner:
+            continue
+        if not _can_read(owner, scope, readers):
+            continue
+        parts = str(r["tags"] or "").split()
+        if len(parts) < 3 or parts[0] != "conversation" or parts[1] != "summary":
+            continue
+        agent = parts[2]
+        lst = out.setdefault(agent, [])
+        if len(lst) < limit:
+            lst.append([str(r["created_at"] or ""), str(r["value"] or "")])
+    return out
+
+
+async def _session_memory_update():
+    """Rebuild sensor.ai_session_memory for the people the conversation belongs to."""
+    base = {"friendly_name": "AI Session Memory", "icon": "mdi:account-lock"}
+    if not _read_ctx_helper_bool("input_boolean.ai_memory_context_enabled", True):
+        state.set(SESSION_MEMORY_ENTITY, value="disabled", new_attributes=base)  # noqa: F821
+        return
+    people = session_people()
+    attrs = dict(base)
+    attrs["people"] = ",".join(people)
+    if not people:
+        state.set(SESSION_MEMORY_ENTITY, value="none", new_attributes=attrs)  # noqa: F821
+        return
+    limit = _read_ctx_helper_int("input_number.ai_memory_context_summary_limit", 2)
+    from homeassistant.util import dt as _dt_util
+    now_iso = datetime.now(UTC).isoformat()
+    found = _session_summaries_sync(people, limit, now_iso)
+    for agent, items in found.items():
+        lines = []
+        for item in items:
+            created, value = item[0], item[1]
+            when = created
+            dt = _dt_from_iso(created)
+            if dt is not None:
+                when = _dt_util.as_local(dt).strftime("%Y-%m-%d %H:%M")
+            lines.append(f"· {when}: {value.strip()}")
+        attrs[agent] = "\n".join(lines)
+    state.set(  # noqa: F821
+        SESSION_MEMORY_ENTITY,
+        value="ok" if found else "empty",
+        new_attributes=attrs,
+    )
+
+
+@state_trigger(  # noqa: F821
+    "sensor.occupancy_mode",
+    "sensor.occupancy_mode.persons",
+    "input_select.ai_session_memory_when_unsure",
+    "input_text.ai_session_memory_assume_person",
+    "input_text.ai_primary_user",
+    "input_boolean.ai_memory_context_enabled",
+    "input_number.ai_memory_context_summary_limit",
+)
+async def _session_memory_on_change(**kwargs):
+    """Who is home or a setting changed: rebuild at once (privacy — a person
+    arriving home must not get someone else's sessions in the next prompt)."""
+    await _session_memory_update()
+
+
+@service(supports_response="optional")  # noqa: F821
+async def session_memory_refresh():
+    """Rebuild sensor.ai_session_memory now.
+
+    yaml
+    name: Session Memory Refresh
+    description: >-
+      Rebuild sensor.ai_session_memory (each agent's latest session summaries
+      with the person the conversation belongs to). Runs on its own; call it
+      after changing summaries by hand.
+    """
+    if _is_test_mode():
+        log.info("memory [TEST]: would refresh session memory")  # noqa: F821
+        return
+    await _session_memory_update()
+    attrs = state.getattr(SESSION_MEMORY_ENTITY) or {}  # noqa: F821
+    return {
+        "status": "ok",
+        "op": "session_memory_refresh",
+        "state": state.get(SESSION_MEMORY_ENTITY),  # noqa: F821
+        "people": attrs.get("people", ""),
+        "agents": sorted([k for k in attrs if k not in ("friendly_name", "icon", "people")]),
+    }
+
+
 # ── Todo Mirror (I-6) ─────────────────────────────────────────────────────────
 
 TODO_L2_MARKER = "[L2:"
 TODO_DEFAULT_ENTITY = "todo.ai_memory"
+TODO_EVENT_KEY_RE = r"^(?:watch|listen|sleep|meal)_\d{4}_\d{2}_\d{2}(?:_|$)"  # use with re.match
+TODO_HASH_TOKEN = "h:"
+TODO_DELETE_TOKEN = "del:"
+TODO_SCOPE_SETS = {
+    "shared": ("household", "couple"),        # default (decision 1)
+    "agent": ("user", "household", "couple"),
+    "user": ("user",),
+    "household": ("household",),
+    "all": (),                                # () = no scope restriction
+}
+TODO_DEFAULT_SCOPE_FILTER = "shared"
+TODO_FETCH_LIMIT = 2000
+TODO_DELETE_GRACE_MINUTES = 25
+TODO_SUPPORTS_DESCRIPTION = 64  # TodoListEntityFeature.SET_DESCRIPTION_ON_ITEM
+TODO_TYPED_TAGS = "todo,user_added"  # tags of a row stored from a typed item
+TODO_TYPED_KEY_MAX_SUFFIX = 99  # typed items take todo_<summary>_2 .. _99 when the key is taken
 
 
 @pyscript_compile  # noqa: F821
@@ -4245,9 +5046,68 @@ def _key_to_title(key: str) -> str:
 
 
 @pyscript_compile  # noqa: F821
-def _build_todo_description(key: str, scope: str, tags: str, value: str = "") -> str:
-    """Format todo item description: L2 marker line + full value."""
-    marker = f"{TODO_L2_MARKER}{key}] scope:{scope} tags:{tags}"
+def _todo_norm(value: Any) -> str:
+    """Normalize a value for to-do hashing the way local_todo's .ics store keeps it.
+
+    CRLF becomes LF; every other C0 control character except TAB and LF, and
+    DEL, is removed (ical drops them when the list is re-read from its file
+    after a restart, a lone CR included); then NFC, rstripped lines, stripped.
+    Without this, a reloaded item would look edited although nobody touched it.
+    """
+    text = "" if value is None else str(value)
+    text = text.replace("\r\n", "\n")
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text)
+    text = unicodedata.normalize("NFC", text)
+    return "\n".join([line.rstrip() for line in text.split("\n")]).strip()
+
+
+@pyscript_compile  # noqa: F821
+def _todo_hash(value: Any) -> str:
+    """12-hex sha256 of the normalized value: the marker's h: token."""
+    import hashlib as _hashlib
+
+    return _hashlib.sha256(_todo_norm(value).encode("utf-8")).hexdigest()[:12]
+
+
+@pyscript_compile  # noqa: F821
+def _todo_marker_token(desc: str | None, name: str) -> str:
+    """Return the value of a marker-line token ('h:' or 'del:'), or ''.
+
+    Reads only the first line, skips the [L2:...] token and stops at the
+    first 'scope:' token, so a legacy marker gives '' and an 'h:' inside
+    the tags is ignored.
+    """
+    if not desc:
+        return ""
+    first_line = str(desc).split("\n", 1)[0]
+    for tok in first_line.split():
+        if tok.startswith(TODO_L2_MARKER):
+            continue
+        if tok.startswith("scope:"):
+            break
+        if tok.startswith(name):
+            return tok[len(name):]
+    return ""
+
+
+@pyscript_compile  # noqa: F821
+def _build_todo_description(
+    key: str, scope: str, tags: str, value: str = "", pending_delete: int = 0
+) -> str:
+    """Format a to-do description: marker line, blank line, value.
+
+    Marker: [L2:<key>] h:<hash of value> [del:<epoch>] scope:<scope> tags:<tags>.
+    The h: and del: tokens sit before 'scope:' so an older parser still reads
+    scope and tags after a rollback (and ignores the new tokens). Whitespace
+    runs in scope and tags are collapsed to one space so the marker stays on
+    one line: the value is read by position below it.
+    """
+    marker = f"{TODO_L2_MARKER}{key}] {TODO_HASH_TOKEN}{_todo_hash(value)}"
+    if pending_delete:
+        marker += f" {TODO_DELETE_TOKEN}{int(pending_delete)}"
+    one_scope = " ".join(str(scope).split())
+    one_tags = " ".join(str(tags).split())
+    marker += f" scope:{one_scope} tags:{one_tags}"
     if value:
         return f"{marker}\n\n{value}"
     return marker
@@ -4255,41 +5115,380 @@ def _build_todo_description(key: str, scope: str, tags: str, value: str = "") ->
 
 @pyscript_compile  # noqa: F821
 def _extract_value_from_description(desc: str) -> str:
-    """Extract value portion from todo description (after marker + blank line)."""
+    """Extract the value from a to-do description: the text below the marker line and its blank line.
+
+    The layout is fixed (marker line, blank line, value), the same one
+    _todo_marker_token reads. If the blank line under the marker is gone, the
+    value is unreadable and '' is returned (the edit is discarded and L2 wins):
+    splitting on the first blank line anywhere would take only the later
+    paragraphs of a multi-paragraph value as the edit and cut the first one.
+    """
     if not desc or TODO_L2_MARKER not in desc:
         return ""
-    parts = desc.split("\n\n", 1)
-    return parts[1].strip() if len(parts) > 1 else ""
+    lines = str(desc).replace("\r\n", "\n").split("\n", 2)
+    if len(lines) < 3 or lines[1].strip() != "":
+        return ""
+    return lines[2].strip()
 
 
 @pyscript_compile  # noqa: F821
-def _extract_scope_from_description(desc: str) -> str:
-    """Extract scope from marker line: [L2:key] scope:VALUE tags:..."""
-    if not desc or "scope:" not in desc:
-        return ""
-    marker_line = desc.split("\n")[0]
-    for part in marker_line.split():
-        if part.startswith("scope:"):
-            return part[6:]
-    return ""
+def _todo_row_mirrorable(
+    key: str,
+    scope: str,
+    owner: str,
+    scopes: list[str] | tuple[str, ...],
+    owner_slug: str,
+    include_events: bool,
+    extra_prefixes: list[str],
+) -> bool:
+    """Return True when a row may be mirrored to the to-do list.
+
+    False when scopes is non-empty and the row's scope is not in it; when the
+    key starts with NON_AGENT_KEY_PREFIXES or an extra prefix; when it is a
+    dated per-event row and include_events is off; or when owner_slug is set
+    and a user-scope row's owner set does not contain it. Expiry is checked
+    by the caller.
+    """
+    key = key or ""
+    scope = scope or ""
+    if scopes and scope not in scopes:
+        return False
+    if key.startswith(NON_AGENT_KEY_PREFIXES):
+        return False
+    if extra_prefixes and key.startswith(tuple(extra_prefixes)):
+        return False
+    if not include_events and re.match(TODO_EVENT_KEY_RE, key):
+        return False
+    if owner_slug and scope == "user":
+        owner_set = [o.strip() for o in (owner or "").split(",")]
+        if owner_slug not in owner_set:
+            return False
+    return True
 
 
 @pyscript_compile  # noqa: F821
-def _extract_tags_from_description(desc: str) -> str:
-    """Extract tags from marker line: [L2:key] scope:... tags:VALUE."""
-    if not desc or "tags:" not in desc:
-        return ""
-    marker_line = desc.split("\n")[0]
-    idx = marker_line.find("tags:")
-    if idx < 0:
-        return ""
-    return marker_line[idx + 5:].strip()
+def _todo_tick_action(
+    row: dict[str, Any] | None,
+    desc: str,
+    now_iso: str,
+    now_epoch: int,
+    mirrorable: bool,
+    delete_on_complete: bool,
+    grace_minutes: int,
+) -> tuple[str, str]:
+    """Decide what a ticked synced item gets (memory_todo_sync Step 2).
+
+    Returns (action, reason); the first matching rule wins:
+      R1 'remove'  the row is missing or expired: drop the item
+      R2 'skip'    the row is outside the mirror filter: drop the item, keep the row
+      R3 'untick'  deletes are off, the item has no value hash, or the row
+                   changed since the item showed it: un-tick and refresh
+      R4 'stamp'   no valid del: token yet: stamp one, the item stays ticked
+      R5 'wait'    inside the undo window
+      R6 'forget'  forget the row, then drop the item
+    """
+    if row is None:
+        return "remove", "row_missing"
+    exp = row.get("expires_at")
+    if exp and exp <= now_iso:
+        return "remove", "row_expired"
+    if not mirrorable:
+        return "skip", "not_mirrored"
+    if not delete_on_complete:
+        return "untick", "delete_on_complete is off"
+    base = _todo_marker_token(desc, TODO_HASH_TOKEN)
+    if not base:
+        return "untick", "item has no value hash"
+    if _todo_hash(row.get("value")) != base:
+        return "untick", "memory changed since the item was shown"
+    del_tok = _todo_marker_token(desc, TODO_DELETE_TOKEN)
+    if not (del_tok and del_tok.isascii() and del_tok.isdigit()):
+        return "stamp", ""
+    if now_epoch - int(del_tok) < int(grace_minutes) * 60:
+        return "wait", ""
+    return "forget", ""
+
+
+@pyscript_compile  # noqa: F821
+def _todo_edit_action(old_desc: str, l2_raw: str) -> str:
+    """Decide how a synced item's value relates to its L2 row (Step 5).
+
+    'l2'        L2 wins: no base hash (legacy item), emptied item, or unchanged item
+    'cas'       the item was edited and the row did not move: compare-and-swap
+    'conflict'  both changed since the last sync: the writer wins (decision 3)
+    """
+    base = _todo_marker_token(old_desc, TODO_HASH_TOKEN)
+    if not base:
+        return "l2"
+    todo_raw = _extract_value_from_description(old_desc)
+    if _todo_norm(todo_raw) == "" or _todo_hash(todo_raw) == base:
+        return "l2"
+    if _todo_hash(l2_raw) != base:
+        return "conflict"
+    return "cas"
+
+
+@pyscript_compile  # noqa: F821
+def _todo_pending_edit(desc: str) -> bool:
+    """Return True when an item carries an unsynced edit.
+
+    Its non-empty value no longer hashes to the h: base the mirror last wrote.
+    A legacy item (no h:) or an emptied one never counts.
+    """
+    base = _todo_marker_token(desc, TODO_HASH_TOKEN)
+    if not base:
+        return False
+    raw = _extract_value_from_description(desc)
+    return _todo_norm(raw) != "" and _todo_hash(raw) != base
+
+
+@pyscript_compile  # noqa: F821
+def _todo_user_item_scope(scopes: list[str] | tuple[str, ...], default_scope: str) -> str:
+    """Scope for an item typed into the list (decision 2).
+
+    'household' when the scope set excludes user rows, 'user' when it
+    excludes household rows, else default_scope ('user' or 'household';
+    anything else counts as 'user'). An empty set means no restriction.
+    """
+    ds = str(default_scope or "").strip().lower()
+    if ds not in ("user", "household"):
+        ds = "user"
+    has_user = (not scopes) or ("user" in scopes)
+    has_household = (not scopes) or ("household" in scopes)
+    if not has_user:
+        return "household"
+    if not has_household:
+        return "user"
+    return ds
+
+
+@pyscript_executor  # noqa: F821
+def _todo_fetch_candidates_db_sync(
+    scopes: list[str], now_iso: str, limit_rows: int
+) -> list[dict[str, Any]]:
+    """Fetch unexpired, agent-facing candidate rows for the mirror (no bump).
+
+    The NON_AGENT_KEY_PREFIXES exclusion runs in SQL, so module rows cannot
+    use up the LIMIT window when every scope is mirrored.
+    """
+    clause, clause_params = _non_agent_key_clause("key")
+    sql = (
+        "SELECT key, value, scope, tags, owner, created_at, last_used_at, expires_at "
+        "FROM mem WHERE (expires_at IS NULL OR expires_at > ?)"
+    )
+    params: list[Any] = [now_iso]
+    if scopes:
+        sql += " AND scope IN (" + ",".join(["?"] * len(scopes)) + ")"
+        params.extend(list(scopes))
+    if clause:
+        sql += " AND (" + clause + ")"
+        params.extend(clause_params)
+    sql += " ORDER BY last_used_at DESC LIMIT ?"
+    params.append(int(limit_rows))
+    for attempt in range(2):
+        try:
+            _ensure_db_once(force=attempt == 1)
+            with closing(_get_db_connection()) as conn:
+                rows = conn.execute(sql, params).fetchall()
+                return [dict(r) for r in rows]
+        except sqlite3.OperationalError:
+            _reset_db_ready()
+            if attempt == 0:
+                time.sleep(0.1)
+                continue
+            raise
+    return []
+
+
+@pyscript_executor  # noqa: F821
+def _todo_read_row_db_sync(key_norm: str) -> dict[str, Any] | None:
+    """Read one row for the mirror without bumping last_used_at; None when missing."""
+    for attempt in range(2):
+        try:
+            _ensure_db_once(force=attempt == 1)
+            with closing(_get_db_connection()) as conn:
+                row = conn.execute(
+                    "SELECT key, value, scope, tags, owner, created_at, last_used_at, "
+                    "expires_at FROM mem WHERE key = ?",
+                    (key_norm,),
+                ).fetchone()
+                return dict(row) if row is not None else None
+        except sqlite3.OperationalError:
+            _reset_db_ready()
+            if attempt == 0:
+                time.sleep(0.1)
+                continue
+            raise
+    return None
+
+
+@pyscript_executor  # noqa: F821
+def _memory_update_value_db_sync(
+    key_norm: str, new_value: str, expected_value: str, now_iso: str
+) -> int:
+    """Compare-and-swap a row's value for a to-do edit.
+
+    Only value and last_used_at change; scope, tags, owner, created_at and
+    expires_at are kept. No autolink, no sensor update, no vector change.
+    Returns -1 when the DB is read-only, else the rows updated: 1, or 0 when
+    the row changed since it was read (or is gone).
+    """
+    if not _is_write_allowed():
+        return -1
+    for attempt in range(2):
+        try:
+            _ensure_db_once(force=attempt == 1)
+            with closing(_get_db_connection()) as conn:
+                cur = conn.execute(
+                    "UPDATE mem SET value = ?, last_used_at = ? WHERE key = ? AND value = ?",
+                    (new_value, now_iso, key_norm, expected_value),
+                )
+                updated = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                conn.commit()
+            _track_write_success()
+            return updated
+        except sqlite3.OperationalError:
+            _reset_db_ready()
+            _track_write_failure()
+            if attempt == 0:
+                time.sleep(0.1)
+                continue
+            raise
+    return 0
+
+
+@pyscript_executor  # noqa: F821
+def _todo_touch_typed_row_db_sync(
+    key_norm: str, value: str, scope: str, tags: str, now_iso: str, renew_until_iso: str
+) -> int:
+    """Renew a row a typed item is linked to, as storing it again would have.
+
+    last_used_at becomes now, and an expiry sooner than renew_until_iso moves
+    out to it (a NULL expiry stays NULL). Compare-and-touch: only while value,
+    scope and tags still match what the item would store; value, scope, tags
+    and owner never change. Returns -1 when the DB is read-only, else the rows
+    updated: 1, or 0 when the row changed since it was read (or is gone).
+    """
+    if not _is_write_allowed():
+        return -1
+    for attempt in range(2):
+        try:
+            _ensure_db_once(force=attempt == 1)
+            with closing(_get_db_connection()) as conn:
+                cur = conn.execute(
+                    "UPDATE mem SET last_used_at = ?, expires_at = CASE "
+                    "WHEN expires_at IS NOT NULL AND expires_at < ? THEN ? "
+                    "ELSE expires_at END "
+                    "WHERE key = ? AND value = ? AND lower(trim(scope)) = ? AND tags = ?",
+                    (now_iso, renew_until_iso, renew_until_iso, key_norm, value, scope, tags),
+                )
+                updated = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                conn.commit()
+            _track_write_success()
+            return updated
+        except sqlite3.OperationalError:
+            _reset_db_ready()
+            _track_write_failure()
+            if attempt == 0:
+                time.sleep(0.1)
+                continue
+            raise
+    return 0
+
+
+async def _todo_fetch_candidates_db(
+    scopes: list[str], now_iso: str, limit_rows: int
+) -> list[dict[str, Any]]:
+    """Async wrapper for _todo_fetch_candidates_db_sync."""
+    return _todo_fetch_candidates_db_sync(scopes, now_iso, limit_rows)
+
+
+async def _todo_read_row_db(key_norm: str) -> dict[str, Any] | None:
+    """Async wrapper for _todo_read_row_db_sync."""
+    return _todo_read_row_db_sync(key_norm)
+
+
+async def _memory_update_value_db(
+    key_norm: str, new_value: str, expected_value: str, now_iso: str
+) -> int:
+    """Async wrapper for _memory_update_value_db_sync; reports a switch to read-only mode."""
+    mode_before = _db_mode
+    err = None
+    updated = 0
+    try:
+        updated = _memory_update_value_db_sync(key_norm, new_value, expected_value, now_iso)
+    except Exception as exc:
+        err = exc
+    await _report_db_mode_switch(mode_before, "todo_edit")
+    if err is not None:
+        raise err
+    return updated
+
+
+async def _todo_touch_typed_row_db(
+    key_norm: str, value: str, scope: str, tags: str, now_iso: str, renew_until_iso: str
+) -> int:
+    """Async wrapper for _todo_touch_typed_row_db_sync; reports a switch to read-only mode."""
+    mode_before = _db_mode
+    err = None
+    updated = 0
+    try:
+        updated = _todo_touch_typed_row_db_sync(
+            key_norm, value, scope, tags, now_iso, renew_until_iso
+        )
+    except Exception as exc:
+        err = exc
+    await _report_db_mode_switch(mode_before, "todo_touch")
+    if err is not None:
+        raise err
+    return updated
+
+
+async def _todo_add_item(todo_entity: str, summary: str, description: str, key: str) -> bool:
+    """Add a to-do item; True on success (the file's to_thread service pattern).
+
+    blocking=True for all three item helpers: a non-blocking call returns
+    before local_todo runs it, so a failure would count as a success and HA
+    would log the whole service data (the memory value) at ERROR.
+    """
+    def _add(e=todo_entity, s=summary, d=description):
+        service.call("todo", "add_item", blocking=True, entity_id=e, item=s, description=d)  # noqa: F821
+    try:
+        await asyncio.to_thread(_add)
+        return True
+    except Exception as exc:
+        log.warning("memory_todo_sync: failed to add todo item for %s: %s", key, exc)  # noqa: F821
+        return False
+
+
+async def _todo_update_item(todo_entity: str, uid: str, key: str, **fields: Any) -> bool:
+    """Update a to-do item by uid (rename / status / description); True on success."""
+    def _update(e=todo_entity, u=uid, f=fields):
+        service.call("todo", "update_item", blocking=True, entity_id=e, item=u, **f)  # noqa: F821
+    try:
+        await asyncio.to_thread(_update)
+        return True
+    except Exception as exc:
+        log.warning("memory_todo_sync: failed to update todo item for %s: %s", key, exc)  # noqa: F821
+        return False
+
+
+async def _todo_remove_item(todo_entity: str, uid: str, key: str) -> bool:
+    """Remove a to-do item by uid; True on success."""
+    def _remove(e=todo_entity, u=uid):
+        service.call("todo", "remove_item", blocking=True, entity_id=e, item=u)  # noqa: F821
+    try:
+        await asyncio.to_thread(_remove)
+        return True
+    except Exception as exc:
+        log.warning("memory_todo_sync: failed to remove todo item for %s: %s", key, exc)  # noqa: F821
+        return False
 
 
 @service(supports_response="optional")  # noqa: F821
 async def memory_todo_sync(
     todo_entity: str = TODO_DEFAULT_ENTITY,
-    scope_filter: str = "all",
+    scope_filter: str = TODO_DEFAULT_SCOPE_FILTER,
     owner_filter: str = "",
     tag_filter: str = "",
     query_filter: str = "",
@@ -4297,32 +5496,49 @@ async def memory_todo_sync(
     max_items: int = 50,
     include_important: bool = True,
     default_scope: str = "user",
+    include_event_logs: bool = False,
+    exclude_prefixes: str = "",
+    delete_on_complete: bool = True,
+    delete_grace_minutes: int = TODO_DELETE_GRACE_MINUTES,
+    dry_run: bool = False,
 ):
     """
     yaml
     name: Memory Todo Sync
     description: >-
-      Bidirectional sync between L2 memory and a HA todo list.
-      L2→todo: mirrors matching entries. todo→L2: propagates user additions
-      and edits. Completed (checked off) synced items delete the L2 entry.
+      Bidirectional sync between L2 memory and a HA todo list. L2→todo mirrors
+      the rows that pass the filters (shared rows by default; module runtime
+      rows are never mirrored). todo→L2 stores items typed into the list and
+      writes value edits back to L2, keeping the row's expiry, owner, scope and
+      tags; if the row's writer changed it too, the writer wins and a warning
+      is logged. Ticking a synced item forgets the L2 entry after an undo
+      window, only if the row is unchanged and the requester may read it; a
+      refused tick is un-ticked. Every HA user can see the list, and Assist
+      can read and tick it when the entity is exposed.
     fields:
       todo_entity:
         name: Todo entity
-        description: Target todo list entity.
+        description: Target todo list entity. It must support item descriptions.
         default: todo.ai_memory
         selector:
           entity:
             domain: todo
       scope_filter:
         name: Scope filter
-        description: "Filter by scope type: all (no filter), user, or household."
-        default: all
+        description: >-
+          Which rows to mirror: shared (household + couple), agent (user +
+          household + couple), user, household, or all (no scope
+          restriction). Module runtime rows are never mirrored. An unknown
+          value falls back to shared.
+        default: shared
         selector:
           select:
-            options: [all, user, household]
+            options: [shared, agent, user, household, all]
       owner_filter:
         name: Owner filter
-        description: "Optional: filter by a specific person. Only applies when scope is 'user' or 'all'."
+        description: >-
+          Optional person. When set, a user-scope row is mirrored only if this
+          person is in its owner set; shared rows are not affected.
         default: ""
         selector:
           entity:
@@ -4357,29 +5573,149 @@ async def memory_todo_sync(
             max: 200
       include_important:
         name: Include important
-        description: Always include entries tagged 'remember' or 'important'.
+        description: >-
+          Also add up to 20 memories found by a search for remember important
+          (in key, value or tags). They still pass the other filters and come
+          after the other rows, so max items can cut them.
         default: true
         selector:
           boolean:
       default_scope:
         name: Default scope for user items
-        description: "Scope assigned to user-created todo items synced to L2."
+        description: >-
+          Scope for items typed into the list. When the scope filter excludes
+          user rows (shared, household) items are stored as household, so they
+          stay visible in the list; when it includes only user rows they are
+          stored as user.
         default: user
         selector:
           select:
             options: [user, household]
+      include_event_logs:
+        name: Include event logs
+        description: >-
+          Also mirror dated per-event rows (watch_, listen_, sleep_ and meal_
+          followed by a date).
+        default: false
+        selector:
+          boolean:
+      exclude_prefixes:
+        name: Exclude key prefixes
+        description: >-
+          Comma-separated stored-key prefixes to skip, added to the built-in
+          module list (for example watch_summary_, not watch:).
+        default: ""
+        selector:
+          text:
+      delete_on_complete:
+        name: Delete on complete
+        description: >-
+          Ticking an item forgets its L2 entry after the undo window. Off:
+          nothing is forgotten and a tick is undone (the item then leaves the
+          list at the next sync if its row fails the tag, query, age or item
+          count filters). With either setting, a ticked item whose row is gone
+          or expired, or outside the scope, owner, event-log or hidden-prefix
+          filters, is removed and nothing is forgotten.
+        default: true
+        selector:
+          boolean:
+      delete_grace_minutes:
+        name: Delete grace (minutes)
+        description: >-
+          Undo window between a tick and the forget; un-ticking inside it
+          cancels. 0 forgets at the first run after the tick was stamped.
+        default: 25
+        selector:
+          number:
+            min: 0
+            max: 1440
+      dry_run:
+        name: Dry run
+        description: Report the planned changes (keys and counts only) without writing.
+        default: false
+        selector:
+          boolean:
     """
     if _is_test_mode():
         log.info("memory [TEST]: would sync todo entity=%s", todo_entity)  # noqa: F821
         return
 
-    owner_slug = owner_filter.split(".", 1)[1] if "." in str(owner_filter) else (owner_filter or "")
+    # ── Setup: filters and flags ──
+    sf = str(scope_filter or "").strip().lower() or TODO_DEFAULT_SCOPE_FILTER
+    if sf not in TODO_SCOPE_SETS:
+        log.warning(  # noqa: F821
+            f"memory_todo_sync: unknown scope_filter '{scope_filter}'; "
+            f"using '{TODO_DEFAULT_SCOPE_FILTER}'"
+        )
+        sf = TODO_DEFAULT_SCOPE_FILTER
+    scopes = TODO_SCOPE_SETS[sf]
+    owner_raw = str(owner_filter or "").strip().lower()
+    owner_slug = owner_raw.split(".", 1)[1] if "." in owner_raw else owner_raw
+    include_events = _parse_bool(include_event_logs, False)
+    deletes_on = _parse_bool(delete_on_complete, True)
+    dry = _parse_bool(dry_run, False)
+    want_important = _parse_bool(include_important, True)
+    extra = [p.strip().lower() for p in str(exclude_prefixes or "").split(",") if p.strip()]
+    try:
+        grace_min = int(float(delete_grace_minutes))
+    except (TypeError, ValueError):
+        grace_min = TODO_DELETE_GRACE_MINUTES
+    grace_min = max(0, min(grace_min, 1440))
+    try:
+        max_n = max(1, int(float(max_items)))
+    except (TypeError, ValueError):
+        max_n = 50
+    now_iso = _utcnow_iso()
+    now_epoch = int(time.time())
+
+    # ── Guard: the list must keep descriptions (they carry the L2 markers) ──
+    try:
+        todo_attrs = state.getattr(todo_entity)  # noqa: F821
+    except NameError:
+        todo_attrs = None
+    if todo_attrs is None:
+        guard_error = "todo_entity_not_found"
+    else:
+        try:
+            feature_bits = int(todo_attrs.get("supported_features", 0) or 0)
+        except (TypeError, ValueError, AttributeError):
+            feature_bits = 0
+        guard_error = (
+            "" if feature_bits & TODO_SUPPORTS_DESCRIPTION
+            else "todo_entity_lacks_descriptions"
+        )
+    if guard_error:
+        log.warning(f"memory_todo_sync: {guard_error} ({todo_entity}); nothing synced")  # noqa: F821
+        return {
+            "status": "error",
+            "op": "todo_sync",
+            "error": guard_error,
+            "todo_entity": todo_entity,
+        }
 
     added_to_todo = 0
+    updated_todo = 0
     removed_from_todo = 0
     added_to_l2 = 0
     deleted_from_l2 = 0
     edited_in_l2 = 0
+    conflicts = 0
+    pending_deletes = 0
+    refused_deletes = 0
+    skipped_deletes = 0
+    duplicates_removed = 0
+    # dry_run: keys only, never values
+    planned: dict[str, list[str]] = {
+        "planned_add_to_todo": [],
+        "planned_update_todo": [],
+        "planned_remove_from_todo": [],
+        "planned_edit_l2": [],
+        "planned_conflicts": [],
+        "planned_forget": [],
+        "planned_pending_delete": [],
+        "planned_untick": [],
+        "planned_add_to_l2": [],
+    }
 
     # ── Step 1: Get current todo items ──
     try:
@@ -4398,74 +5734,232 @@ async def memory_todo_sync(
         log.error("memory_todo_sync: failed to get todo items: %s", exc)  # noqa: F821
         return {"status": "error", "op": "todo_sync", "error": str(exc)}
 
-    # Parse existing synced keys and detect completed items
-    synced_keys: dict[str, dict] = {}  # key → todo item
+    # Parse existing synced keys and detect completed items. Marker keys are
+    # normalized, so a legacy 'todo:x' marker matches its stored row 'todo_x'.
+    synced_keys: dict[str, dict] = {}  # key → first needs_action item
+    duplicate_items: list[tuple[str, dict]] = []  # later needs_action items, same key
     completed_keys: list[tuple[str, dict]] = []  # (key, item) pairs
     user_items: list[dict] = []  # items without L2 marker
 
     for item in todo_items:
         desc = item.get("description", "") or ""
-        l2_key = _parse_l2_key_from_description(desc)
+        raw_key = _parse_l2_key_from_description(desc)
+        l2_key = _normalize_key(raw_key) if raw_key else ""
         if l2_key:
             if item.get("status") == "completed":
                 completed_keys.append((l2_key, item))
+            elif l2_key in synced_keys:
+                # Keep the copy that carries an unsynced edit, so removing the
+                # duplicate does not drop the edit.
+                kept = synced_keys[l2_key]
+                if _todo_pending_edit(desc) and not _todo_pending_edit(
+                    kept.get("description", "") or ""
+                ):
+                    duplicate_items.append((l2_key, kept))
+                    synced_keys[l2_key] = item
+                else:
+                    duplicate_items.append((l2_key, item))
             else:
                 synced_keys[l2_key] = item
         else:
             if item.get("status") != "completed":
                 user_items.append(item)
 
-    # ── Step 2: Handle completed items → delete from L2 ──
+    # ── Step 2: ticked items (decision 3) ──
+    # A tick forgets the row only after the undo window, only if the row still
+    # holds what the item showed, and never a row the requester may not read.
+    # Keys whose item survives this step are skipped by Step 5 and the stale pass.
+    step2_keys: set[str] = set()
+    # Keys whose item is still ticked after this step (a later run may forget
+    # the row at that key): Step 6 neither links a typed item to them nor
+    # stores a new row under them.
+    pending_tick_keys: set[str] = set()
+    # Dry run: keys R6 would forget now; Step 6 plans them as free keys.
+    dry_forgotten: set[str] = set()
+    # memory_forget(key) with no owner reads as the active user (not_owner
+    # otherwise); a dry run uses the same readers to predict R6.
+    forget_readers = _readers_for("") if (dry and completed_keys) else []
     for l2_key, item in completed_keys:
+        uid = item.get("uid", "")
+        item_desc = item.get("description", "") or ""
         try:
-            await memory_forget(key=l2_key)
+            row = await _todo_read_row_db(l2_key)
+        except Exception as exc:
+            log.warning(  # noqa: F821
+                f"memory_todo_sync: could not read the row of a ticked item "
+                f"key={l2_key} ({exc}); retrying next run"
+            )
+            step2_keys.add(l2_key)
+            pending_tick_keys.add(l2_key)
+            continue
+        mirrorable = row is not None and _todo_row_mirrorable(
+            l2_key,
+            row.get("scope") or "",
+            row.get("owner") or "",
+            scopes,
+            owner_slug,
+            include_events,
+            extra,
+        )
+        action, reason = _todo_tick_action(
+            row, item_desc, now_iso, now_epoch, mirrorable, deletes_on, grace_min
+        )
+
+        if action == "remove":  # R1: row gone or expired
+            if dry:
+                planned["planned_remove_from_todo"].append(l2_key)
+                removed_from_todo += 1
+            elif await _todo_remove_item(todo_entity, uid, l2_key):
+                removed_from_todo += 1
+            else:
+                pending_tick_keys.add(l2_key)  # still ticked: retried next run
+            continue
+
+        if action == "skip":  # R2: outside the mirror filter, keep the row
+            skipped_deletes += 1
+            if dry:
+                planned["planned_remove_from_todo"].append(l2_key)
+                removed_from_todo += 1
+                continue
+            log.warning(  # noqa: F821
+                f"memory_todo_sync: ticked item is outside the mirror filter "
+                f"key={l2_key}; item removed, memory kept"
+            )
+            if await _todo_remove_item(todo_entity, uid, l2_key):
+                removed_from_todo += 1
+            else:
+                pending_tick_keys.add(l2_key)
+            continue
+
+        if action == "untick":  # R3: refuse, un-tick and refresh from the row
+            refused_deletes += 1
+            step2_keys.add(l2_key)
+            if dry:
+                planned["planned_untick"].append(l2_key)
+                continue
+            log.warning(  # noqa: F821
+                f"memory_todo_sync: to-do tick refused key={l2_key} ({reason}); item un-ticked"
+            )
+            unticked = await _todo_update_item(
+                todo_entity,
+                uid,
+                l2_key,
+                status="needs_action",
+                description=_build_todo_description(
+                    l2_key,
+                    row.get("scope") or "",
+                    row.get("tags") or "",
+                    row.get("value") or "",
+                ),
+            )
+            if not unticked:
+                pending_tick_keys.add(l2_key)
+            continue
+
+        if action == "stamp":  # R4: start the undo window; the item stays ticked
+            step2_keys.add(l2_key)
+            pending_tick_keys.add(l2_key)
+            if dry:
+                planned["planned_pending_delete"].append(l2_key)
+                pending_deletes += 1
+                continue
+            stamped = await _todo_update_item(
+                todo_entity,
+                uid,
+                l2_key,
+                description=_build_todo_description(
+                    l2_key,
+                    row.get("scope") or "",
+                    row.get("tags") or "",
+                    row.get("value") or "",
+                    pending_delete=now_epoch,
+                ),
+            )
+            if stamped:
+                pending_deletes += 1
+            continue
+
+        if action == "wait":  # R5: inside the undo window
+            step2_keys.add(l2_key)
+            pending_tick_keys.add(l2_key)
+            continue
+
+        # R6: forget with the active user's readers, then drop the item
+        if dry:
+            planned["planned_forget"].append(l2_key)
             deleted_from_l2 += 1
-        except Exception:
-            pass
-        try:
-            def _remove(uid=item.get("uid", "")):
-                service.call("todo", "remove_item", entity_id=todo_entity, item=uid)  # noqa: F821
-            await asyncio.to_thread(_remove)
             removed_from_todo += 1
+            step2_keys.add(l2_key)
+            if _can_read(row.get("owner") or "", row.get("scope") or "", forget_readers):
+                dry_forgotten.add(l2_key)
+            continue
+        try:
+            res = await memory_forget(key=l2_key)
+        except Exception as exc:
+            res = {"status": "error", "error": str(exc)}
+        if isinstance(res, dict) and res.get("status") == "ok":
+            deleted_from_l2 += 1
+            log.warning(f"memory_todo_sync: memory forgotten from a to-do tick key={l2_key}")  # noqa: F821
+            if await _todo_remove_item(todo_entity, uid, l2_key):
+                removed_from_todo += 1
+            else:
+                pending_tick_keys.add(l2_key)
+            continue
+        res_error = "error"
+        if isinstance(res, dict):
+            res_error = str(res.get("error") or res.get("status") or "error")
+        try:
+            row2 = await _todo_read_row_db(l2_key)
         except Exception:
-            pass
+            # Keep the item ticked with its del: token; retried at the next run.
+            step2_keys.add(l2_key)
+            pending_tick_keys.add(l2_key)
+            continue
+        if row2 is None:
+            if await _todo_remove_item(todo_entity, uid, l2_key):
+                removed_from_todo += 1
+            else:
+                pending_tick_keys.add(l2_key)
+            continue
+        refused_deletes += 1
+        step2_keys.add(l2_key)
+        log.warning(  # noqa: F821
+            f"memory_todo_sync: to-do tick refused key={l2_key} ({res_error}); item un-ticked"
+        )
+        unticked = await _todo_update_item(
+            todo_entity,
+            uid,
+            l2_key,
+            status="needs_action",
+            description=_build_todo_description(
+                l2_key,
+                row2.get("scope") or "",
+                row2.get("tags") or "",
+                row2.get("value") or "",
+            ),
+        )
+        if not unticked:
+            pending_tick_keys.add(l2_key)
 
     # ── Step 3: Query L2 for matching entries ──
     _ensure_db_once()
     try:
-        search_q = query_filter.strip() if query_filter else ""
+        search_q = str(query_filter or "").strip()
         if search_q:
-            l2_entries = await _memory_search_db(search_q, max_items)
+            l2_entries = await _memory_search_db(search_q, max_n)
         else:
-            # No query filter — direct SQL fetch (FTS5 doesn't support "get all")
-            def _fetch_all():
-                with closing(_get_db_connection()) as conn:
-                    rows = conn.execute(
-                        """
-                        SELECT key, value, scope, tags, created_at, last_used_at, expires_at
-                        FROM mem
-                        WHERE expires_at IS NULL OR expires_at > ?
-                        ORDER BY last_used_at DESC
-                        LIMIT ?
-                        """,
-                        (_utcnow_iso(), max_items * 2),
-                    ).fetchall()
-                    return [
-                        {
-                            "key": r["key"], "value": r["value"], "scope": r["scope"],
-                            "tags": r["tags"], "created_at": r["created_at"],
-                            "last_used_at": r["last_used_at"], "expires_at": r["expires_at"],
-                        }
-                        for r in rows
-                    ]
-            l2_entries = await asyncio.to_thread(_fetch_all)
+            # No query filter: direct SQL fetch (FTS5 doesn't support "get all").
+            # Scope set and module-prefix exclusion run in SQL; owner is selected.
+            l2_entries = await _todo_fetch_candidates_db(list(scopes), now_iso, TODO_FETCH_LIMIT)
     except Exception as exc:
+        # Without the candidate set every synced item would look stale and be
+        # removed (losing any pending edit), so stop here; the next run retries.
         log.warning("memory_todo_sync: L2 query failed: %s", exc)  # noqa: F821
-        l2_entries = []
+        return {"status": "error", "op": "todo_sync", "error": f"l2_query_failed: {exc}"}
 
-    # Also fetch "important" entries if enabled
+    # Also fetch "important" entries if enabled (they pass the same filters)
     important_entries = []
-    if include_important:
+    if want_important:
         try:
             important_entries = await _memory_search_db("remember important", 20)
         except Exception:
@@ -4487,11 +5981,23 @@ async def memory_todo_sync(
 
     filtered: dict[str, dict] = {}
     for key, entry in all_entries.items():
-        # Scope filter
-        if scope_filter != "all" and entry.get("scope", "") != scope_filter:
+        # Ticked items still pending in Step 2 keep their item as it is
+        if key in step2_keys:
             continue
-        # Owner filter — match scope == owner_slug (person-scoped entries)
-        if owner_slug and entry.get("scope", "") != owner_slug:
+        # Scope set, module families, event rows, owner set
+        if not _todo_row_mirrorable(
+            key,
+            entry.get("scope", "") or "",
+            entry.get("owner", "") or "",
+            scopes,
+            owner_slug,
+            include_events,
+            extra,
+        ):
+            continue
+        # Expired rows (the search paths do not filter expiry)
+        entry_expires = entry.get("expires_at")
+        if entry_expires and entry_expires <= now_iso:
             continue
         # Tag filter
         if tag_set:
@@ -4506,14 +6012,19 @@ async def memory_todo_sync(
             if created and created < cutoff_iso:
                 continue
         filtered[key] = entry
-        if len(filtered) >= max_items:
+        if len(filtered) >= max_n:
             break
 
-    # ── Step 5: L2→todo — add new, update changed, remove stale ──
-    updated_todo = 0
+    # ── Step 5: L2→todo — add new, refresh changed, write genuine edits back ──
+    # An item counts as edited only when its own value no longer hashes to the
+    # h: base the mirror last wrote; a writer's update of the row is not an edit.
     sorted_filtered = sorted(filtered.items(), key=lambda kv: kv[1].get("created_at", ""), reverse=True)
     for key, entry in sorted_filtered:
-        value = entry.get("value", "")
+        l2_raw = entry.get("value", "")
+        if l2_raw is None:
+            l2_raw = ""
+        entry_scope = entry.get("scope", "")
+        entry_tags = entry.get("tags", "")
         created = entry.get("created_at", "")
         ts_prefix = ""
         if created:
@@ -4521,141 +6032,287 @@ async def memory_todo_sync(
             if dt:
                 ts_prefix = dt.astimezone().strftime("%b %d %H:%M") + " — "
         summary = ts_prefix + _key_to_title(key)
-        desc = _build_todo_description(key, entry.get("scope", ""), entry.get("tags", ""), value)
-        if key in synced_keys:
-            existing = synced_keys[key]
-            old_summary = (existing.get("summary", "") or "").strip()
-            old_desc = (existing.get("description", "") or "").strip()
-            if old_summary != summary.strip() or old_desc != desc.strip():
-                # ── I-6a: Detect user edits on todo side ──
-                old_todo_value = _extract_value_from_description(old_desc)
-                l2_value = (value or "").strip()
+        desc = _build_todo_description(key, entry_scope, entry_tags, l2_raw)
+        if key not in synced_keys:
+            if dry:
+                planned["planned_add_to_todo"].append(key)
+                added_to_todo += 1
+            elif await _todo_add_item(todo_entity, summary, desc, key):
+                added_to_todo += 1
+            continue
 
-                if old_todo_value and old_todo_value != l2_value:
-                    # Todo value differs from L2 — user edited the todo
-                    # Propagate todo edit back to L2
-                    edit_scope = (
-                        _extract_scope_from_description(old_desc)
-                        or entry.get("scope", "user")
+        existing = synced_keys[key]
+        uid = existing.get("uid", "")
+        old_summary = (existing.get("summary", "") or "").strip()
+        old_desc = (existing.get("description", "") or "").strip()
+        edit = _todo_edit_action(old_desc, l2_raw)
+        if edit == "cas":
+            # Value-only compare-and-swap: expiry, owner, scope, tags and
+            # created_at stay; fails safe if a writer changed the row meanwhile.
+            todo_raw = _extract_value_from_description(old_desc)
+            if dry:
+                planned["planned_edit_l2"].append(key)
+                edited_in_l2 += 1
+                desc = _build_todo_description(key, entry_scope, entry_tags, todo_raw)
+            else:
+                cas_note = "memory.db is read-only"
+                try:
+                    n_cas = await _memory_update_value_db(
+                        key, _normalize_value(todo_raw), l2_raw, now_iso
                     )
-                    edit_tags = (
-                        _extract_tags_from_description(old_desc)
-                        or entry.get("tags", "")
+                except Exception as exc:
+                    n_cas = -1
+                    cas_note = str(exc)
+                if n_cas == 1:
+                    edited_in_l2 += 1
+                    desc = _build_todo_description(key, entry_scope, entry_tags, todo_raw)
+                    log.warning(  # noqa: F821
+                        f"memory_todo_sync: to-do edit written to L2 key={key} "
+                        "(expiry/owner/scope kept)"
+                    )
+                elif n_cas == 0:
+                    # A writer changed the row after the fetch: its value wins.
+                    # Show the current row, not the value fetched at the start.
+                    conflicts += 1
+                    log.warning(  # noqa: F821
+                        f"memory_todo_sync: to-do edit dropped, row rewritten by its writer key={key}"
                     )
                     try:
-                        await memory_set(
-                            key=key,
-                            value=old_todo_value,
-                            scope=edit_scope,
-                            tags=edit_tags,
-                            expiration_days=0,
-                            force_new=True,
+                        current = await _todo_read_row_db(key)
+                    except Exception:
+                        current = None
+                    if current is not None:
+                        desc = _build_todo_description(
+                            key,
+                            current.get("scope") or "",
+                            current.get("tags") or "",
+                            current.get("value") or "",
                         )
-                        edited_in_l2 += 1
-                        log.info(  # noqa: F821
-                            "memory_todo_sync: user edit propagated "
-                            "todo→L2 key=%s", key,
-                        )
-                    except Exception as exc:
-                        log.warning(  # noqa: F821
-                            "memory_todo_sync: failed to propagate "
-                            "edit for %s: %s", key, exc,
-                        )
-                    # Regenerate description from updated value
-                    desc = _build_todo_description(
-                        key, edit_scope, edit_tags, old_todo_value,
+                else:
+                    # Leave the item untouched this run so the edit survives.
+                    log.warning(  # noqa: F821
+                        f"memory_todo_sync: to-do edit kept in the list key={key} "
+                        f"({cas_note}); retrying next run"
                     )
-
-                # Update todo to match (L2-changed or post-edit-propagation)
-                try:
-                    def _update(uid=existing.get("uid", ""), s=summary, d=desc):
-                        service.call(  # noqa: F821
-                            "todo", "update_item",
-                            entity_id=todo_entity,
-                            item=uid,
-                            rename=s,
-                            description=d,
-                        )
-                    await asyncio.to_thread(_update)
-                    updated_todo += 1
-                except Exception:
-                    pass
-            continue
-        try:
-            def _add(s=summary, d=desc):
-                service.call(  # noqa: F821
-                    "todo", "add_item",
-                    entity_id=todo_entity,
-                    item=s,
-                    description=d,
+                    continue
+        elif edit == "conflict":
+            # Both changed: the writer's value wins (decision 3)
+            conflicts += 1
+            if dry:
+                planned["planned_conflicts"].append(key)
+            else:
+                log.warning(  # noqa: F821
+                    f"memory_todo_sync: to-do edit dropped, row rewritten by its writer key={key}"
                 )
-            await asyncio.to_thread(_add)
-            added_to_todo += 1
-        except Exception as exc:
-            log.warning("memory_todo_sync: failed to add todo item for %s: %s", key, exc)  # noqa: F821
 
-    # Remove synced items whose keys are no longer in filtered set
+        if old_summary != summary.strip() or old_desc != desc.strip():
+            if dry:
+                planned["planned_update_todo"].append(key)
+                updated_todo += 1
+            elif await _todo_update_item(
+                todo_entity, uid, key, rename=summary, description=desc
+            ):
+                updated_todo += 1
+
+    # Remove synced items whose keys are no longer mirrored (Step 2 keys keep
+    # their item), then duplicate items carrying an already-synced key.
     for key, item in synced_keys.items():
-        if key not in filtered:
-            try:
-                def _remove(uid=item.get("uid", "")):
-                    service.call("todo", "remove_item", entity_id=todo_entity, item=uid)  # noqa: F821
-                await asyncio.to_thread(_remove)
-                removed_from_todo += 1
-            except Exception:
-                pass
+        if key in filtered or key in step2_keys:
+            continue
+        if dry:
+            planned["planned_remove_from_todo"].append(key)
+            removed_from_todo += 1
+            continue
+        # An edit still pending on the item is lost with it: say so (keys only).
+        if _todo_pending_edit(item.get("description", "") or ""):
+            log.warning(  # noqa: F821
+                f"memory_todo_sync: to-do edit dropped, memory left the mirror key={key}"
+            )
+        if await _todo_remove_item(todo_entity, item.get("uid", ""), key):
+            removed_from_todo += 1
+    for key, item in duplicate_items:
+        if dry:
+            planned["planned_remove_from_todo"].append(key)
+            removed_from_todo += 1
+            duplicates_removed += 1
+            continue
+        # Step 1 kept the copy with an edit; a second edited copy loses its edit.
+        if _todo_pending_edit(item.get("description", "") or ""):
+            log.warning(  # noqa: F821
+                f"memory_todo_sync: to-do edit dropped with a duplicate item key={key}"
+            )
+        if await _todo_remove_item(todo_entity, item.get("uid", ""), key):
+            removed_from_todo += 1
+            duplicates_removed += 1
 
-    # ── Step 6: todo→L2 — sync user-created items ──
+    # ── Step 6: todo→L2 — items typed into the list (decision 2) ──
+    # Stored as household when the scope set excludes user rows, so the next
+    # sync keeps showing them. The value is the summary (as before).
+    # A typed item never overwrites a row that exists when this sync checks
+    # its key. It is linked to a live row that already holds exactly what it
+    # would store and that the writer may read (linking renews last_used_at
+    # and the expiry, as storing it again did); else it takes the first free
+    # key of todo_<summary>, todo_<summary>_2 ... _99 (expired rows count as
+    # taken). A failed marker write therefore retries onto the same row
+    # instead of creating a copy. A key whose item is still ticked after Step 2
+    # (undo window, or a failed read, un-tick or removal) is skipped whether
+    # its row exists or not: R6 could forget the row from under the new item.
+    # A refused tick that was un-ticked keeps its row, so that row can be linked.
+    user_scope = _todo_user_item_scope(scopes, default_scope)
+    typed_owner = owner_slug if (user_scope == "user" and owner_slug) else ""
+    typed_readers = _readers_for(typed_owner) if user_items else []
+    typed_renew_until = (datetime.now(UTC) + timedelta(days=365)).isoformat()
+    # Dry run: keys this run would store, so a later identical item links to
+    # them as it would in the real run (keys only; the values stay local).
+    dry_planned: dict[str, str] = {}
     for item in user_items:
         summary = (item.get("summary", "") or "").strip()
         if not summary:
             continue
-        new_key = f"todo:{_normalize_key(summary)}"
-        if not new_key or new_key == "todo:":
+        base_key = _normalize_key("todo_" + summary)
+        if not base_key or base_key == "todo":
             continue
-        try:
-            await memory_set(
-                key=new_key,
-                value=summary,
-                scope=default_scope,
-                tags="todo,user_added",
-                expiration_days=365,
-            )
-            added_to_l2 += 1
-        except Exception as exc:
-            log.warning("memory_todo_sync: failed to create L2 entry for '%s': %s", summary, exc)  # noqa: F821
-            continue
-        # Update todo item with L2 marker
-        desc = _build_todo_description(new_key, default_scope, "todo,user_added")
-        try:
-            def _update(uid=item.get("uid", ""), s=summary, d=desc):
-                service.call(  # noqa: F821
-                    "todo", "update_item",
-                    entity_id=todo_entity,
-                    item=uid,
-                    rename=s,
-                    description=d,
+        typed_value = _normalize_value(summary)
+        new_key = ""
+        reuse = False
+        lookup_failed = False
+        for n in range(1, TODO_TYPED_KEY_MAX_SUFFIX + 1):
+            cand = base_key if n == 1 else f"{base_key}_{n}"
+            if cand in dry_planned:
+                if dry_planned[cand] == typed_value:
+                    new_key = cand
+                    reuse = True
+                    break
+                continue
+            try:
+                if dry and cand in dry_forgotten:
+                    row = None  # the real run's R6 forgets it before this step
+                else:
+                    row = await _todo_read_row_db(cand)
+            except Exception as exc:
+                log.warning(  # noqa: F821
+                    f"memory_todo_sync: could not check key={cand} for a typed item "
+                    f"({exc}); item left unmarked, retrying next run"
                 )
-            await asyncio.to_thread(_update)
-        except Exception:
-            pass
+                lookup_failed = True
+                break
+            if row is None:
+                if cand in pending_tick_keys:
+                    continue  # a ticked item still carries this key: R6 could forget a new row
+                new_key = cand
+                break
+            row_expires = row.get("expires_at")
+            if not (
+                cand not in pending_tick_keys
+                and (not row_expires or row_expires > now_iso)
+                and (row.get("value") or "") == typed_value
+                and (row.get("scope") or "").strip().lower() == user_scope
+                and (row.get("tags") or "") == TODO_TYPED_TAGS
+                and _can_read(row.get("owner") or "", row.get("scope") or "", typed_readers)
+            ):
+                continue
+            if dry:
+                new_key = cand
+                reuse = True
+                break
+            # Link to the row: renew it; 0 means it changed since the read,
+            # so it counts as taken. -1 (read-only) links it as it is.
+            try:
+                n_touch = await _todo_touch_typed_row_db(
+                    cand, typed_value, user_scope, TODO_TYPED_TAGS, now_iso, typed_renew_until
+                )
+            except Exception as exc:
+                log.warning(  # noqa: F821
+                    f"memory_todo_sync: could not renew key={cand} for a typed item "
+                    f"({exc}); item left unmarked, retrying next run"
+                )
+                lookup_failed = True
+                break
+            if n_touch == 0:
+                continue
+            new_key = cand
+            reuse = True
+            break
+        if lookup_failed:
+            continue
+        if not new_key:
+            log.warning(  # noqa: F821
+                f"memory_todo_sync: no free key for a typed item key={base_key} "
+                f"(_2 to _{TODO_TYPED_KEY_MAX_SUFFIX} taken); item left unmarked"
+            )
+            continue
+        if dry:
+            if not reuse:
+                dry_planned[new_key] = typed_value
+                planned["planned_add_to_l2"].append(new_key)
+                added_to_l2 += 1
+            continue
+        if not reuse:
+            set_kwargs: dict[str, Any] = {
+                "key": new_key,
+                "value": summary,
+                "scope": user_scope,
+                "tags": TODO_TYPED_TAGS,
+                "expiration_days": 365,
+                "force_new": True,
+            }
+            if typed_owner:
+                set_kwargs["owner"] = typed_owner
+            try:
+                res = await memory_set(**set_kwargs)
+            except Exception as exc:
+                res = {"status": "error", "error": str(exc)}
+            res_status = "error"
+            if isinstance(res, dict):
+                res_status = str(res.get("status") or "error")
+                if res_status == "error" and res.get("error"):
+                    res_status = f"error:{res.get('error')}"
+            if res_status != "ok":
+                # Leave the item unmarked so the next run retries it.
+                log.warning(  # noqa: F821
+                    f"memory_todo_sync: could not store to-do item key={new_key} "
+                    f"(status={res_status}); retrying next run"
+                )
+                continue
+            added_to_l2 += 1
+        # Mark the item only once the row exists; the marker names the stored key
+        await _todo_update_item(
+            todo_entity,
+            item.get("uid", ""),
+            new_key,
+            rename=summary,
+            description=_build_todo_description(new_key, user_scope, TODO_TYPED_TAGS, summary),
+        )
 
     log.info(  # noqa: F821
         "memory_todo_sync: +%d todo, ~%d todo, -%d todo, "
-        "+%d L2, -%d L2, edit→L2 %d",
+        "+%d L2, -%d L2, edit→L2 %d, conflicts %d, pending %d, "
+        "refused %d, skipped %d, duplicates %d%s",
         added_to_todo, updated_todo, removed_from_todo,
         added_to_l2, deleted_from_l2, edited_in_l2,
+        conflicts, pending_deletes, refused_deletes, skipped_deletes,
+        duplicates_removed, " (dry run)" if dry else "",
     )
-    return {
+    response: dict[str, Any] = {
         "status": "ok",
         "op": "todo_sync",
+        "dry_run": dry,
+        "scope_filter": sf,
         "added_to_todo": added_to_todo,
         "updated_todo": updated_todo,
         "removed_from_todo": removed_from_todo,
         "added_to_l2": added_to_l2,
         "deleted_from_l2": deleted_from_l2,
         "edited_in_l2": edited_in_l2,
+        "conflicts": conflicts,
+        "pending_deletes": pending_deletes,
+        "refused_deletes": refused_deletes,
+        "skipped_deletes": skipped_deletes,
+        "duplicates_removed": duplicates_removed,
     }
+    if dry:
+        response.update(planned)
+    return response
 
 
 # ── BUDGET HISTORY: Rolling Usage Tracking ──────────────────────────────────

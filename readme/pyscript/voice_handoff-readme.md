@@ -18,7 +18,8 @@ Executes agent handoffs by switching the satellite's assist pipeline select enti
 
 | Trigger | Function | Condition |
 |---------|----------|-----------|
-| `@time_trigger("startup")` | `_voice_handoff_startup` | Auto-discover satellite device mappings from entity registry. |
+| `@time_trigger("startup")` | `_voice_handoff_startup` | Auto-discover satellite device mappings from entity registry, then build the assistant-change triggers below. |
+| `@state_trigger` on each satellite's assistant select (built from `_select_map` by `_register_conversation_reset_triggers()`) | `_on_assistant_changed` | When a satellite's assistant changes (handoff, restore, era reset, budget fallback, or a change in the UI), start a new HA conversation on that satellite once it is idle. See Notes. |
 
 Note: The `@event_trigger("ai_handoff_request")` listener is disabled -- the `voice_handoff.yaml` blueprint is the sole handoff handler. The service remains available for manual/programmatic calls.
 
@@ -30,6 +31,8 @@ Note: The `@event_trigger("ai_handoff_request")` listener is disabled -- the `vo
 - `_generate_llm_line(prompt, mode, agent_entity, fallback, ...)` -- Generate text via static / ha_text_ai / pipeline_agent / conversation_agent. 4-mode pattern with I-45a safety prefix for greeting/farewell.
 - `_wait_for_audio_done(satellite, timeout)` -- Wait for voice_assistant IDLE then actual audio completion. Event-driven via `task.wait_until` with dual signal: `esphome.voice_tts_done` event (primary) and media_player idle (fallback).
 - `_restore_pipeline(satellite, pipeline_select, saved_pipeline, delay_seconds)` -- Restore pipeline after handoff timeout. Waits for satellite idle before restoring.
+- `_satellite_conversation_id(hass, sat)` / `_satellite_forget_conversation(hass, sat, expected)` -- `@pyscript_compile` helpers that read and clear the satellite entity's HA conversation ID (private attribute, feature-checked).
+- `_on_assistant_changed(select_entity, old, new)` -- forgets the conversation that was current when the assistant changed, after waiting (up to 120 s) for the satellite to be idle; a newer conversation (e.g. the handoff's own `start_conversation`) is left alone.
 
 ## State Dependencies
 
@@ -62,3 +65,4 @@ Pairs with helpers defined across multiple packages: `packages/ai_self_awareness
 - **Restore modes**: `source` (restore to previous pipeline), `preferred` (restore to "preferred"), `never` (no auto-restore). Pending restores tracked per-satellite.
 - **Thread safety**: `_handoff_lock` (threading.Lock) protects `_restore_tasks` and `_restore_info` dicts.
 - **mic_behavior**: `llm_decides` = agent can ask follow-ups, `single_turn` = agent instructed to end with statements only.
+- **New conversation on every assistant change (workaround)**: when an agent's reply asks a follow-up, Home Assistant remembers that agent under the conversation ID and sends the next turn with that ID to it, ignoring the satellite's current pipeline (`assist_pipeline` `prepare_recognize_intent`). The satellite entity reuses its conversation ID for every wake-word turn until the chat session has been idle for 5 minutes. So after a handoff restore, an era reset or a budget fallback, the next wake could be answered by the *previous* agent in the new agent's voice. The watcher fixes this by clearing the satellite's conversation ID when its assistant select changes. HA has no public way to do that (`start_conversation` creates a new conversation but also opens the mic), so it sets a **private attribute** of the satellite entity. It is feature-checked: if HA's internals change it logs one warning and does nothing. The ESP firmware's own conversation ID is ignored by HA, so this can't be fixed in firmware. Agents keep context through Extended OpenAI Conversation's per-device history.

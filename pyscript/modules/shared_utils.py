@@ -3,6 +3,7 @@
 Helper functions shared across multiple pyscript modules.
 Imported via: from shared_utils import build_result_entity_name, load_entity_config
 Imported via: from shared_utils import discover_persons, get_person_slugs, get_person_tracker, get_person_config
+Imported via: from shared_utils import normalize_owner, present_persons, attribution_owner
 """
 import threading
 import time
@@ -203,6 +204,34 @@ def get_person_config(slug: str, key: str, default=None):
     return discover_persons().get(slug, {}).get(key, default)
 
 
+def present_persons() -> list[str]:
+    """Return the sorted slugs of the persons who are home right now.
+
+    Reads each live person.<slug> state (phone / tracker presence) and keeps
+    the ones that are exactly "home". It bypasses the 5-minute
+    discover_persons() cache, because presence changes faster than that.
+    A person entity that disappears while it is read is skipped.
+
+    Returns [] when nobody is home or no person exists. Never raises.
+    Used for per-audience attribution (music_taste play counts).
+    """
+    try:
+        names = state.names("person")  # noqa: F821
+    except Exception:
+        return []
+    slugs = []
+    for eid in names:
+        try:
+            cur = state.get(eid)  # noqa: F821
+        except NameError:
+            continue  # removed since state.names() listed it
+        if cur == "home":
+            slug = str(eid).split(".", 1)[-1]
+            if slug and slug not in slugs:
+                slugs.append(slug)
+    return sorted(slugs)
+
+
 # ── Entity Name Helper ──────────────────────────────────────────────────────
 
 def build_result_entity_name(entity_id: str) -> dict:
@@ -225,14 +254,15 @@ def resolve_active_user() -> str:
     """Resolve active user via identity confidence (highest wins).
 
     Falls back to first person from discover_persons() if no confidence
-    data available.
+    data available. A person without a sensor.identity_confidence_<slug>
+    counts as confidence 0 (state.get raises NameError for a missing entity).
     """
     best_slug, best_conf = "", 0
     for eid in state.names("person"):  # noqa: F821
         slug = eid.split(".", 1)[1]
         try:
             conf = int(float(state.get(f"sensor.identity_confidence_{slug}") or 0))  # noqa: F821
-        except (TypeError, ValueError):
+        except (NameError, TypeError, ValueError):
             conf = 0
         if conf > best_conf:
             best_slug, best_conf = slug, conf
@@ -244,17 +274,73 @@ def resolve_active_user() -> str:
 
 # ── Memory Owner Resolution (QS-5) ───────────────────────────────────────
 
+# Scopes whose rows belong to nobody unless the caller names an owner: shared
+# rows are readable by every person, module rows by every module. memory.py
+# keeps identical copies (_SHARED_SCOPES / _MODULE_SCOPES): keep them equal.
+MEMORY_SHARED_SCOPES = ("household", "session", "couple")
+MEMORY_MODULE_SCOPES = ("system", "music")
+
+
+def normalize_owner(raw: str = "", valid=None) -> str:
+    """Normalize an owner string to a sorted, comma-joined set of slugs.
+
+    Splits on ",", strips and lowercases each part, drops empty parts (and,
+    when valid is given, parts not in it), removes duplicates and sorts:
+    "Bob, alice" -> "alice,bob", "alice,,ALICE" -> "alice", " , " -> "".
+    Pure: reads no state, and never raises for str or None input.
+
+    Args:
+        raw: Owner string, e.g. "alice" or "bob,alice". None counts as "".
+        valid: Optional list, tuple or set of allowed slugs (compared
+            lowercased; a comma-joined string also works). None keeps all.
+    """
+    allowed = None
+    if valid is not None:
+        if isinstance(valid, str):
+            valid = valid.split(",")
+        allowed = []
+        for v in valid:
+            v_norm = str(v or "").strip().lower()
+            if v_norm:
+                allowed.append(v_norm)
+    parts = []
+    for part in str(raw or "").split(","):
+        p = part.strip().lower()
+        if not p or p in parts:
+            continue
+        if allowed is not None and p not in allowed:
+            continue
+        parts.append(p)
+    return ",".join(sorted(parts))
+
+
+def attribution_owner(slugs) -> str:
+    """Owner string for a group of persons, e.g. from present_persons().
+
+    [] -> "", ["alice"] -> "alice", ["bob", "alice"] -> "alice,bob".
+    A single string is read as an owner string and normalized.
+    """
+    if isinstance(slugs, str):
+        return normalize_owner(slugs)
+    return normalize_owner(",".join([str(s) for s in (slugs or []) if s]))
+
+
 def resolve_memory_owner(explicit_owner: str = "", scope: str = "user") -> str:
     """Resolve owner for a memory operation.
 
     Priority:
-      1. Explicit owner parameter (normalized).
-      2. Auto-resolve from identity confidence (for user scope).
-      3. Empty string (for household/session scope).
+      1. Explicit owner parameter (normalized with normalize_owner), in any
+         scope.
+      2. Empty string for shared scopes (household/session/couple) and
+         module scopes (system/music): those rows belong to nobody.
+      3. Auto-resolve from identity confidence (user scope, or an empty or
+         unknown scope).
     """
-    if explicit_owner:
-        return explicit_owner.strip().lower()
-    if scope in ("household", "session"):
+    owner = normalize_owner(explicit_owner)
+    if owner:
+        return owner
+    sc = str(scope or "").strip().lower()
+    if sc in MEMORY_SHARED_SCOPES or sc in MEMORY_MODULE_SCOPES:
         return ""
     return resolve_active_user()
 
@@ -264,16 +350,25 @@ def resolve_memory_owner_with_confidence(
 ) -> tuple:
     """Resolve owner with certainty flag for dual-occupancy safety.
 
+    Same owner rules as resolve_memory_owner(). A missing
+    sensor.occupancy_mode counts as not dual, and a missing identity sensor
+    as confidence 0, instead of raising NameError.
+
     Returns:
         (owner_slug: str, is_certain: bool)
         is_certain is False when occupancy is dual and the confidence
         gap between the top two persons is below 20 points.
     """
-    if explicit_owner:
-        return explicit_owner.strip().lower(), True
-    if scope in ("household", "session"):
+    owner = normalize_owner(explicit_owner)
+    if owner:
+        return owner, True
+    sc = str(scope or "").strip().lower()
+    if sc in MEMORY_SHARED_SCOPES or sc in MEMORY_MODULE_SCOPES:
         return "", True
-    occ = str(state.get("sensor.occupancy_mode") or "")  # noqa: F821
+    try:
+        occ = str(state.get("sensor.occupancy_mode") or "")  # noqa: F821
+    except NameError:
+        occ = ""
     if occ != "dual":
         return resolve_active_user(), True
     # Dual mode — check confidence gap
@@ -284,7 +379,7 @@ def resolve_memory_owner_with_confidence(
             scores[slug] = int(
                 float(state.get(f"sensor.identity_confidence_{slug}") or 0)  # noqa: F821
             )
-        except (TypeError, ValueError):
+        except (NameError, TypeError, ValueError):
             scores[slug] = 0
     if len(scores) >= 2:
         ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
@@ -292,3 +387,95 @@ def resolve_memory_owner_with_confidence(
         if gap < 20:
             return ranked[0][0], False  # uncertain
     return resolve_active_user(), True
+
+
+
+# ── Session Memory: who a conversation belongs to (2026-12-06) ──────────────
+#
+# Used by conversation_sensor.py (saving turns and summaries) and memory.py
+# (recalling an agent's own past sessions into its prompt, and filtering
+# agents' own searches). Identity here is presence (phones, router), not
+# voice: with one person home the conversation is theirs; when the house
+# can't tell (several people home, or nobody detected) the user's choice in
+# input_select.ai_session_memory_when_unsure decides. Guests: never saved.
+# resolve_memory_owner_with_confidence() is deliberately NOT used: in dual
+# occupancy it calls a 20-point identity-confidence gap "certain", and that
+# gap is a presence gap, not knowledge of who is speaking.
+
+SESSION_MEMORY_POLICY_ENTITY = "input_select.ai_session_memory_when_unsure"
+SESSION_MEMORY_ASSUME_ENTITY = "input_text.ai_session_memory_assume_person"
+SESSION_POLICY_NONE = "Don't save or recall"
+SESSION_POLICY_EVERYONE = "Save and recall for everyone home"
+SESSION_POLICY_ASSUME = "Assume one person"
+
+
+def session_people_rule(occupancy, persons_home, policy, assume, primary_user, valid) -> list:
+    """Pure rule: the person slugs a conversation belongs to right now.
+
+    occupancy: sensor.occupancy_mode state (solo_<slug> | dual | away | guest).
+    persons_home: its `persons` attribute (list of slugs).
+    policy, assume, primary_user: the helper values.
+    valid: the household's person slugs.
+    Returns a sorted list; [] means: don't save, and recall nothing.
+    Reads no state, so the offline harness can test every branch.
+    """
+    allowed = []
+    for v in valid or []:
+        s = str(v or "").strip().lower()
+        if s and s not in allowed:
+            allowed.append(s)
+    occ = str(occupancy or "").strip().lower()
+    if occ.startswith("solo_"):
+        slug = occ[5:]
+        if slug in allowed:
+            return [slug]
+        return []
+    if occ not in ("dual", "away"):
+        return []  # guest, unknown, unavailable
+    pol = str(policy or "").strip()
+    if pol == SESSION_POLICY_EVERYONE:
+        home = []
+        for p in persons_home or []:
+            s = str(p or "").strip().lower()
+            if s in allowed and s not in home:
+                home.append(s)
+        return sorted(home)
+    if pol == SESSION_POLICY_ASSUME:
+        who = str(assume or "").strip().lower()
+        if who in ("", "unknown", "unavailable", "none"):
+            who = str(primary_user or "").strip().lower()
+        if who in allowed:
+            return [who]
+        return []
+    return []  # SESSION_POLICY_NONE, blank or unknown policy
+
+
+def session_people() -> list:
+    """The person slugs the current conversation belongs to (session_people_rule)."""
+    try:
+        occ = state.get("sensor.occupancy_mode")  # noqa: F821
+        attrs = state.getattr("sensor.occupancy_mode") or {}  # noqa: F821
+    except NameError:
+        occ = ""
+        attrs = {}
+    home = attrs.get("persons") or []
+    if isinstance(home, str):
+        home = [p.strip(" '\"") for p in home.strip("[]").split(",")]
+    values = {}
+    for eid in (
+        SESSION_MEMORY_POLICY_ENTITY,
+        SESSION_MEMORY_ASSUME_ENTITY,
+        "input_text.ai_primary_user",
+    ):
+        try:
+            values[eid] = state.get(eid)  # noqa: F821
+        except NameError:
+            values[eid] = ""
+    return session_people_rule(
+        occ,
+        home,
+        values[SESSION_MEMORY_POLICY_ENTITY],
+        values[SESSION_MEMORY_ASSUME_ENTITY],
+        values["input_text.ai_primary_user"],
+        get_person_slugs(),
+    )

@@ -42,7 +42,7 @@ from shared_utils import build_result_entity_name, set_last_interaction
 #   - Topic tracking:    3 days (72h)
 #
 # Dependencies:
-#   - pyscript/memory.py (L2: memory_set, memory_search)
+#   - pyscript/memory.py (L2: memory_set, memory_search, memory_retag)
 #   - packages/ai_test_harness.yaml (test mode toggle)
 #
 # Deployed: 2026-03-01 | Pipeline-aware: 2026-03-02
@@ -167,6 +167,11 @@ def _is_mood_detection_enabled() -> bool:
 SUMMARY_DEFAULT_EXPIRY_DAYS = 30
 SUMMARY_MAX_INTERACTIONS = 50
 SUMMARY_MAX_PER_AGENT = 20
+# The only key families summarize_interactions and whisper_retag_automation
+# act on: the stored forms of whisper:interaction:{ts} and
+# INTERACTION_LOG_KEY_PREFIX + "_{agent}_{ts}". Literals, because
+# INTERACTION_LOG_KEY_PREFIX is defined further down.
+_INTERACTION_KEY_PREFIXES = ("whisper_interaction_", "whisper_selflog_")
 _SUMMARY_SYSTEM_PROMPT = (
     "You are a concise interaction log compressor for a smart home system. "
     "Output ONLY the summary — no preamble, no bullet points, no labels. "
@@ -466,12 +471,22 @@ async def _write_to_l2(
         return False
 
 
-async def _search_l2(query: str, limit: int = 10) -> list[dict[str, Any]]:
-    """Search L2 memory for whisper entries. Returns empty list on failure."""
+async def _search_l2(
+    query: str,
+    limit: int = 10,
+    include_related: bool = True,
+) -> list[dict[str, Any]]:
+    """Search L2 memory for whisper entries. Returns empty list on failure.
+
+    include_related=False leaves out the graph-related rows memory_search
+    appends; the summarizer paths pass False because those rows belong to
+    other key families.
+    """
     try:
         result = pyscript.memory_search(  # noqa: F821
             query=query,
             limit=limit,
+            include_related=include_related,
         )
         resp = await result
         if resp and resp.get("status") == "ok":
@@ -827,6 +842,7 @@ async def agent_whisper(
               - user
               - automation
     """
+    global _last_mood_write
     if _is_test_mode():
         log.info("agent_whisper [TEST]: would write whisper for agent=%s", agent_name)  # noqa: F821
         return
@@ -834,7 +850,6 @@ async def agent_whisper(
     if not _is_whisper_enabled():
         return
 
-    global _last_mood_write
     t_start = time.monotonic()
 
     await _ensure_cache()
@@ -1259,20 +1274,15 @@ async def _forget_l2(key: str) -> bool:
 
 
 async def _tag_entry(key: str, entry: dict, new_tag: str, extend_days: int = 0) -> bool:
-    """Add a tag to an existing L2 entry by re-writing with updated tags."""
+    """Add a tag to an existing L2 entry in place (memory_retag keeps value, owner and expiry).
+
+    extend_days > 0 sets the expiry to now + extend_days instead. `entry` is
+    no longer read; it stays in the signature so the callers are unchanged.
+    """
     try:
-        existing_tags = entry.get("tags", "")
-        updated_tags = f"{existing_tags} {new_tag}".strip()
-        kwargs: dict[str, Any] = {
-            "key": key,
-            "value": entry.get("value", ""),
-            "scope": entry.get("scope", "user"),
-            "tags": updated_tags,
-            "force_new": True,
-        }
-        if extend_days > 0:
-            kwargs["expiration_days"] = extend_days
-        result = pyscript.memory_set(**kwargs)  # noqa: F821
+        result = pyscript.memory_retag(  # noqa: F821
+            key=key, add_tags=new_tag, extend_days=extend_days,
+        )
         resp = await result
         return bool(resp and resp.get("status") == "ok")
     except Exception as exc:
@@ -1385,7 +1395,7 @@ async def summarize_interactions(
         expiry = SUMMARY_DEFAULT_EXPIRY_DAYS
 
     # ── Search L2 for interaction entries ──
-    raw = await _search_l2("whisper interaction", limit=max_int * 2)
+    raw = await _search_l2("whisper interaction", limit=max_int * 2, include_related=False)
     if not raw:
         result = {
             "status": "ok", "op": "summarize_interactions",
@@ -1396,11 +1406,15 @@ async def summarize_interactions(
         _set_result("test" if test_mode else "ok", **result)
         return result
 
-    # ── Filter: older than lookback, not already tagged ──
+    # ── Filter: own key families, readable, older than lookback, not tagged ──
     now_utc = datetime.now(UTC)
     now_utc_iso = now_utc.isoformat()
     candidates = []
     for entry in raw:
+        if entry.get("restricted"):
+            continue
+        if not str(entry.get("key", "")).startswith(_INTERACTION_KEY_PREFIXES):
+            continue
         created_at = entry.get("created_at", "")
         tags = entry.get("tags", "")
         tag_set = set(tags.split()) if tags else set()
@@ -1818,13 +1832,17 @@ async def whisper_retag_automation(
             dry_run = True
         dry_run = bool(dry_run)
         t_start = time.monotonic()
-        raw = await _search_l2("whisper interaction", limit=200)
+        raw = await _search_l2("whisper interaction", limit=200, include_related=False)
 
         matched = []
         skipped = 0
+        ignored = 0
         already_tagged = 0
 
         for entry in raw:
+            if entry.get("restricted") or not str(entry.get("key", "")).startswith(_INTERACTION_KEY_PREFIXES):
+                ignored += 1
+                continue
             tags = entry.get("tags", "")
             if "source_automation" in tags:
                 already_tagged += 1
@@ -1865,6 +1883,7 @@ async def whisper_retag_automation(
             "retagged": retagged,
             "failed": failed,
             "skipped": skipped,
+            "ignored": ignored,
             "elapsed_ms": elapsed,
         }
         if dry_run and matched:
@@ -1875,7 +1894,7 @@ async def whisper_retag_automation(
         log.info(  # noqa: F821
             f"whisper_retag_automation: scanned={len(raw)} matched={len(matched)} "
             f"retagged={retagged} failed={failed} already={already_tagged} "
-            f"skipped={skipped} dry_run={dry_run} {elapsed}ms"
+            f"skipped={skipped} ignored={ignored} dry_run={dry_run} {elapsed}ms"
         )
         return result
     except Exception as exc:

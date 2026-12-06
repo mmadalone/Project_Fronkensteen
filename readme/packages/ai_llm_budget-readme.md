@@ -21,7 +21,7 @@ Comprehensive budget tracking and cost control for all AI services: LLM calls/to
 | `sensor.ai_llm_budget_remaining` | template sensor | Multi-metric budget % remaining (min of calls, tokens, cost) |
 | `sensor.ai_tts_budget_remaining` | template sensor | TTS budget % remaining |
 | `sensor.ai_total_daily_cost` | template sensor | Aggregated daily cost from all services (EUR) |
-| `sensor.elevenlabs_credits_remaining` | template sensor | ElevenLabs chars remaining (API or manual cap) |
+| `sensor.elevenlabs_credits_remaining` | template sensor | ElevenLabs chars remaining (API or manual cap). `unavailable` when the API can't be read and no manual cap is set, so an outage never looks like "no credits" |
 | `sensor.elevenlabs_daily_usage` | template sensor | ElevenLabs chars used today (delta from midnight) |
 | `sensor.serper_daily_usage` | template sensor | Serper credits used today (delta from midnight) |
 | `sensor.ai_cost_per_serper_credit` | template sensor | Serper cost per credit in EUR |
@@ -32,10 +32,10 @@ Comprehensive budget tracking and cost control for all AI services: LLM calls/to
 | `sensor.ai_budget_fallback_status` | template sensor | Fallback mode status (normal/fallback_active) |
 | `script.ai_llm_budget_check` | script | Budget gate: returns `{allowed, budget_remaining, ...}` for priority tier |
 | `script.ai_llm_budget_increment` | script | Increments daily call counter (optional `cost` param for multi-call patterns) |
-| `script.ai_budget_reset` | script | Full reset: L2 log, zero counters, snapshot APIs, clear breakdown, deactivate fallback |
+| `script.ai_budget_reset` | script | Full reset: L2 log, zero counters, snapshot APIs, clear breakdown, deactivate fallback (unless ElevenLabs credits are at or below the floor) |
 | `automation.ai_budget_reset_trigger` | automation | Midnight + manual button + startup catch-up trigger for reset script |
 | `automation.ai_llm_call_counter` | automation | Counts LLM + STT calls from pipeline runs and conversation state changes |
-| `automation.ai_budget_fallback_manager` | automation | Activates/deactivates fallback mode on exhaustion/recovery (I-46) |
+| `automation.ai_budget_fallback_manager` | automation | Activates fallback mode on exhaustion (I-46); ends a credit-caused fallback when ElevenLabs credits are back above the floor (`credits_recovered`) |
 | `automation.ai_rest_sensor_recovery` | automation | Retries REST sensors after 5 min when they go unavailable |
 
 ## Dependencies
@@ -60,5 +60,8 @@ Comprehensive budget tracking and cost control for all AI services: LLM calls/to
 - The budget remaining sensor uses a min-of-three-metrics approach: whichever metric (calls, tokens, cost) is most constrained determines the overall budget percentage.
 - Currency is EUR. The `input_select.ai_budget_currency` is a display label only (no conversion logic).
 - REST sensor recovery automation retries unavailable sensors after 5 minutes to prevent stale data for the full scan interval.
-- I-46 fallback mode: on exhaustion, dispatcher returns homeassistant agent, TTS swaps to HA Cloud, persistent notification created, auto-restores at midnight. Setting `ai_elevenlabs_credit_floor` to a negative value disables the ElevenLabs credit gate (allows overage usage).
+- I-46 fallback mode: on exhaustion, dispatcher returns homeassistant agent, TTS swaps to HA Cloud, persistent notification created. Setting `ai_elevenlabs_credit_floor` to a negative value disables the ElevenLabs credit gate (allows overage usage).
+- **Two causes, two ways back.** A fallback caused by the daily LLM budget restores at the midnight reset. A fallback caused by ElevenLabs credits (remaining ≤ `ai_elevenlabs_credit_floor`) lasts until credits are back above the floor: at the billing-cycle reset, or when you lower the floor. The midnight reset no longer cancels it: the activation trigger only fires when credits *cross* the floor, so cancelling it at midnight used to leave the satellites on ElevenLabs while announcements stayed on HA Cloud for the rest of the cycle. The notification and the spoken announcement say which of the two applies (for credits: the next reset date).
+- **Manual override:** the manual reset button runs the same reset script, so it does not end a credit-caused fallback either. Turn `input_boolean.ai_budget_fallback_active` off by hand; it stays off until credits cross the floor again.
+- The fallback manager runs with `max_exceeded: silent`: its own turn-off fires its recovery trigger while it is still running.
 - Deployed: 2026-03-01. Major updates: I-33 (TTS/STT/cost tracking), I-32 (OpenRouter/exchange rate), I-46 (fallback mode).

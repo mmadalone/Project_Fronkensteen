@@ -76,3 +76,4 @@ automation:
             generations={{ states('sensor.ai_music_generations_today') | int(0) }}
           scope: "system"
           tags: "budget,music,daily"
+          force_new: true

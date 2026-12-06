@@ -27,10 +27,10 @@ Configure these helpers after installation. Everything else has sensible default
 | Helper | Type | What to Set |
 |--------|------|-------------|
 | `input_text.ai_primary_user` | text | Your HA person slug (e.g., `alice`). Used as fallback when occupancy can't resolve who's home. |
-| `input_text.ai_context_user_name` | text | Your display name (e.g., `Miquel`) |
-| `input_text.ai_context_user_name_spoken` | text | How TTS should pronounce your name (e.g., `Mee-kel`) |
+| `input_text.ai_context_user_name` | text | Your display name (e.g., `Alex`) |
+| `input_text.ai_context_user_name_spoken` | text | How TTS should pronounce your name (e.g., `AL-ex`) |
 | `input_text.ai_context_user_languages` | text | Languages you speak, comma-separated |
-| `input_text.ai_context_household` | text | Household members (e.g., `Miquel, Jessica (partner)`) |
+| `input_text.ai_context_household` | text | Household members (e.g., `Alex, Sam (partner)`) |
 | `input_text.ai_context_pets` | text | Pets or `none` |
 | `input_select.ai_context_preferred_language` | select | Your preferred response language |
 

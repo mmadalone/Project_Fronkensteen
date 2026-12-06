@@ -8,10 +8,15 @@ blueprint:
 
     Send notifications when your UPS switches to battery power, when
     utility power returns, and when the UPS battery is low. Uses the
-    NUT status sensor (e.g. sensor.madups_status, values like
-    'OL', 'OB DISCHRG', 'OL CHRG').
+    NUT raw status sensor (e.g. sensor.madups_status_data, values
+    like 'OL', 'OB DISCHRG', 'OL CHRG'). Do NOT use the display
+    sensor (sensor.madups_status) — it reports translated prose
+    such as 'Online' / 'On Battery', which this blueprint's flag
+    matching cannot read.
 
     ### Recent changes
+    - **v3:** Use raw status sensor (status_data); no false "power
+      restored" when the UPS goes unavailable mid-outage
     - **v2:** Full style guide compliance — modern syntax, template safety, aliases
     - **v1:** Initial version
   domain: automation
@@ -32,9 +37,11 @@ blueprint:
         ups_status:
           name: UPS status sensor
           description: >
-            Sensor from the NUT integration that reports UPS status
-            (e.g. sensor.madups_status). Values typically contain:
+            Raw status-flag sensor from the NUT integration, normally
+            named sensor.<ups>_status_data. Values contain flags:
             OL = On line (mains), OB = On battery, LB = Low battery.
+            Use the "Status data" entity, not "Status" — the latter is
+            translated prose and will never match.
           default: ""
           selector:
             entity:
@@ -135,7 +142,9 @@ actions:
             value_template: >-
               {{ trigger.id == 'status_change'
                  and 'OB' in previous_status
-                 and 'OB' not in current_status }}
+                 and 'OB' not in current_status
+                 and current_status not in
+                     ['unavailable', 'unknown', 'none', ''] }}
         sequence:
           - alias: "Notify — power restored"
             action: "{{ notify_svc }}"

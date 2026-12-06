@@ -213,37 +213,21 @@ esphome:
 
 **Microphone gain factor.** Since ESPHome 2025.5, the microphone subsystem was refactored. If your microphone was previously configured for 32 bits per sample, add `gain_factor: 4` to `voice_assistant:` to match previous behavior.
 
-### Voice Assistant Event Hooks + Self-Healing (I-56)
+### Voice Assistant Event Hooks (I-56)
 
-The `voice_assistant:` block on each satellite includes event hooks and self-healing for pipeline errors:
+The `voice_assistant:` block on each satellite adds two event hooks on top of the stock Voice PE package. ESPHome merges these lists with the package's own `on_error` / `on_idle` actions; it does not replace them.
 
 ```yaml
-globals:
-  - id: dup_wake_retries
-    type: int
-    initial_value: '0'
-
 voice_assistant:
-  noise_suppression_level: 2
-  auto_gain: 31 dbfs
+  # noise_suppression_level / auto_gain: leave at the stock 0 / 0.
 
-  on_error:          # Self-healing: duplicate_wake_up recovery
+  on_error:          # Report pipeline errors to HA (diagnostics only)
     - homeassistant.event:
         event: esphome.voice_error
         data:
           satellite: ${name}
           error_code: !lambda 'return code;'
           error_message: !lambda 'return message;'
-    - if:
-        condition:
-          lambda: 'return code == "duplicate_wake_up_detected" && id(dup_wake_retries) < 3;'
-        then:
-          - lambda: 'id(dup_wake_retries)++;'
-          - delay: 2s
-          - voice_assistant.start_continuous:
-
-  on_start:          # Reset retry counter on successful pipeline
-    - lambda: 'id(dup_wake_retries) = 0;'
 
   on_idle:           # "Speaker done" signal (best available on Voice PE)
     - homeassistant.event:
@@ -255,8 +239,8 @@ voice_assistant:
 **Key constraints:**
 - `on_tts_stream_end` requires a `speaker` component — Voice PE uses `media_player` instead, so this trigger is **not available**. Use `on_idle` as the closest signal.
 - `on_error` receives `code` (string) and `message` (string) as lambda variables.
-- `voice_assistant.start_continuous` restarts the voice assistant in continuous conversation mode after a delay — handles AEC flush time.
-- Max 3 retries prevents infinite loops if the error persists.
+- **No retry for `duplicate_wake_up_detected`.** The stock package ignores it on purpose (with `stt-no-text-recognized`): HA has already accepted the same wake word moments earlier. The I-56 config retried it with `voice_assistant.start_continuous`, which is not a retry. It switches the firmware into continuous mode, which reopens the mic every time it goes idle until a reboot. It looped the Workshop PE on 2026-12-05, the first time it ever fired (**AP-87**). For a single deliberate re-listen use `voice_assistant.start`.
+- **`noise_suppression_level` / `auto_gain` take effect only since HA 2026.12** (earlier versions ignored them). Keep the stock 0 / 0: the XMOS chip already does noise suppression, gain and echo cancellation, and any other value adds HA's speex processing on top of it. The configs used 3 / 31 dBFS until 2026-12-05 without effect.
 
 ### Current Config Issues to Note
 
@@ -983,7 +967,9 @@ Every blueprint that calls `conversation.process` **MUST** prefix the `text:` fi
     text: "The user's phone battery is at {{ battery }}%."
 ```
 
-**Established prefixes:** `[NOTIFICATION]`, `[REMINDER — ...]`, `[ALARM — ...]`, `[BEDTIME — ...]`, `[ESCALATION — ...]`. The exact label after `[` doesn't matter — the convention is that programmatic calls start with `[` and real voice commands never do.
+**Established prefixes:** `[NOTIFICATION]`, `[REMINDER — ...]`, `[ALARM — ...]`, `[BEDTIME — ...]`, `[ESCALATION — ...]`, `[BRIEFING]` (`proactive_briefing.py`), `[EMAIL ALERT]` (`email_promote.py`). The exact label after `[` doesn't matter — the convention is that programmatic calls start with `[` and real voice commands never do.
+
+**Pyscript too.** The rule covers every `conversation.process` call, including `hass.services.async_call("conversation", "process", ...)` in pyscript. Add the marker at the call site, after any user-configured prompt is rendered, so a prompt supplied by a blueprint input carries it too. Missed until 2026-12-06: `proactive_briefing.py` had no marker, so every on-demand briefing was spoken twice, once by the dispatched agent and once more by whichever agent the reroute picked. `email_promote.py` had the same gap. A new label leaves other code alone: `conversation_sensor.py` skips only `[BANTER`, `[INTERNAL` and `[NOTIFICATION`, so reusing one of those would also stop the reply from being stored and from triggering reactive banter.
 
 **Why this matters:** The `assist_tts_reroute` blueprint (v1.2.1+) triggers on `eoc_finished` events from ALL `conversation.process` calls — not just the target device. It filters programmatic calls by checking `user_input.text.startswith('[')`. Without the prefix, every blueprint LLM call would be re-processed by the reroute (double LLM + double TTS + double speaker playback).
 
@@ -1644,6 +1630,10 @@ These are the ones that'll bite you in the ass if you're not careful:
    Reference implementation: `reactive_banter.yaml` Gate 6 + Step 6h.
 
 10. **One agent per persona, deliberate wake word mapping** — Each persona (Rick, Quark) gets one agent with one pipeline. Map wake words to the correct pipeline so "Hey Rick" routes to Rick's agent and "Hey Quark" routes to Quark's. Scenario-specific context (arrival, bedtime, proactive) is injected via `extra_system_prompt` — never create separate agents per scenario (§8.4). If running dual personas on one satellite (supported since HA 2025.10), map each wake word to a dedicated pipeline. **Clarification:** "one agent per persona" limits agent *count*, not tool *sources*. A single `Rick - Extended` agent can use exposed scripts AND MCP-provided tools simultaneously (§8.3.3). The rule prevents scenario-based agent explosion (O(personas×scenarios)), not multi-tool diversity.
+
+11. **A follow-up question outlives an assistant change** (found 2026-12-05) — When an agent's reply asks a follow-up (`continue_conversation`), HA stores that agent under the conversation ID (`assist_pipeline/default_pipeline.py` `prepare_recognize_intent`), and the next turn with that ID goes to it, **ignoring the satellite's current pipeline**. The satellite entity keeps its own conversation ID (`assist_satellite/entity.py` `_conversation_id`) for every wake-word turn until the chat session has been idle 5 minutes (`helpers/chat_session.py`). The ESP's own conversation ID is ignored by HA, so firmware can't fix it. Symptom: after a handoff restore, era reset, budget fallback or UI change, the next wake answers as the *previous* agent, in the new agent's voice. Fix in place: `voice_handoff.py` watches each satellite's assistant select (from `_select_map`) and, once the satellite is idle, forgets the conversation that was current when it changed. **This is a workaround that sets a private attribute** (no public API exists; `start_conversation` creates a new conversation but opens the mic), feature-checked to log one warning and stop if HA's internals change. Agents keep context through EOC's per-device history.
+
+12. **Agents recalling earlier sessions: private, per agent, per person** (2026-12-06) — EOC's own history lasts 30 minutes, so continuity across sessions comes from L2. `conversation_sensor.py` saves each turn as scope `user`, owned by the person the conversation belongs to, and writes a summary per (agent, person) once the session has been quiet for `input_number.ai_conversation_session_gap_minutes` (plus the nightly batch). `memory.py` publishes `sensor.ai_session_memory` with one attribute per agent, and each agent's prompt reads only its own (`state_attr('sensor.ai_session_memory', '<agent>')`). Portuondo recalls his sessions with you, and no other agent or person sees them. **Who a conversation belongs to** comes from `shared_utils.session_people()`: presence, not voice. With one person home it's theirs. When the house can't tell (several people home, or nobody detected), `input_select.ai_session_memory_when_unsure` decides: Don't save or recall (default), Save and recall for everyone home, or Assume one person (`input_text.ai_session_memory_assume_person`, blank = primary user). The same rule filters agents' own `memory_search` / `memory_related` for session summaries. Never use `resolve_memory_owner_with_confidence()` for this: in dual occupancy it calls a 20-point presence gap "certain". Prompts also carry a worked example ("do you remember…" → recent sessions, else `memory_tool` search) because an agent once guessed a `get` key instead, and examples beat instructions.
 
 ---
 

@@ -43,7 +43,7 @@ from shared_utils import build_result_entity_name
 #     Scope: user, Expiry: configurable (default 7 days)
 #
 # Dependencies:
-#   - pyscript/memory.py (L2: memory_get, memory_set, memory_search)
+#   - pyscript/memory.py (L2: memory_get, memory_set, memory_search, memory_retag)
 #   - packages/ai_context_hot.yaml (ha_text_ai for summarization)
 #   - input_boolean.ai_contact_history_enabled (kill switch)
 #
@@ -197,10 +197,19 @@ async def _l2_set(
         return False
 
 
-async def _l2_search(query: str, limit: int = 30) -> list[dict[str, Any]]:
-    """Search L2 via memory_search. Returns empty list on failure."""
+async def _l2_search(
+    query: str, limit: int = 30, include_related: bool = True,
+) -> list[dict[str, Any]]:
+    """Search L2 via memory_search. Returns empty list on failure.
+
+    include_related=False leaves out the graph-related rows memory_search
+    appends; the summarizer passes False because those rows belong to other
+    key families.
+    """
     try:
-        result = pyscript.memory_search(query=query, limit=limit)  # noqa: F821
+        result = pyscript.memory_search(  # noqa: F821
+            query=query, limit=limit, include_related=include_related,
+        )
         resp = await result
         if resp and resp.get("status") == "ok":
             return resp.get("results", [])
@@ -554,14 +563,18 @@ async def contact_history_summarize(
     if target_contact:
         contact_norm = _normalize_contact(target_contact)
         raw_entries = await _l2_search(
-            f"contact message {contact_norm}", limit=50,
+            f"contact message {contact_norm}", limit=50, include_related=False,
         )
     else:
-        raw_entries = await _l2_search("contact message", limit=100)
+        raw_entries = await _l2_search(
+            "contact message", limit=100, include_related=False,
+        )
 
     # Group by contact
     contact_groups: dict[str, list[dict]] = {}
     for entry in raw_entries:
+        if entry.get("restricted"):
+            continue  # another person's row: value withheld, never re-tag it
         key = entry.get("key", "")
         tags = entry.get("tags", "")
         if "summarized" in tags:
@@ -669,16 +682,11 @@ async def contact_history_summarize(
             digests_created += 1
             entries_processed += len(entries)
 
-            # Tag source entries as summarized
+            # Tag source entries as summarized (memory_retag adds the tag in
+            # place: text, channel tag, owner and expiry stay as they are)
             for src_key in source_keys:
                 try:
-                    result = pyscript.memory_set(  # noqa: F821
-                        key=src_key,
-                        value="",  # keep existing value
-                        tags=f"contact message {contact} summarized",
-                        scope="user",
-                        expiration_days=3,
-                    )
+                    result = pyscript.memory_retag(key=src_key, add_tags="summarized")  # noqa: F821
                     await result
                 except Exception:
                     pass

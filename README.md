@@ -76,7 +76,7 @@ A 4,800-line notification routing engine (`notification_follow_me.yaml`) that in
 
 ### Email — Push and Pull
 
-Mail arriving is handled by `email_follow_me.yaml`, which announces it in character wherever you are. Asking about mail is handled by `email_reader.py` + `voice_email_inbox.yaml`: say "Rick, what's in my inbox?", "any important emails?" or "anything from Jessica?" and the agent answers out loud on the speaker you addressed.
+Mail arriving is handled by `email_follow_me.yaml`, which announces it in character wherever you are. Asking about mail is handled by `email_reader.py` + `voice_email_inbox.yaml`: say "Rick, what's in my inbox?", "any important emails?" or "anything from Sam?" and the agent answers out loud on the speaker you addressed.
 
 Home Assistant's `imap` integration can't do this on its own — its sensor is a bare unread count and every service needs a message id you only learn from the arrival event, so nothing can enumerate a mailbox. The module therefore opens its own read-only IMAP session using the credentials already in your imap config entry (no new dependencies, nothing marked as read). On Gmail it uses server-side `X-GM-RAW` search for `is:important` and category filtering; everywhere else it falls back to plain `UNSEEN`/`SINCE` with client-side ranking, so "any important emails?" still means something. If a search comes back empty it widens the window once rather than flatly answering "nothing" — archived mailboxes are usually near-zero unread.
 
@@ -93,6 +93,8 @@ Say "debate this" and the house becomes a stage. `theatrical_mode.py` orchestrat
 ### Memory System
 
 The system remembers what you said on the couch with the tenacity of a certain Cuban psychoanalyst — and unlike Portuondo, it never throws you out of the session. `memory.py` (4,664 lines, 29 services) provides the L2 persistence layer: SQLite with FTS5 full-text search and sqlite-vec semantic embeddings. CRUD operations, 5 search query variants with semantic blending, graph traversal (1-3 hop depth for related memories), bidirectional todo list sync, automatic archiving with LLM compression, per-contact message history, tag-based organization with TTL expiry, and a dashboard CRUD interface for browsing, editing, and managing entries. Budget history tracking stores per-model cost breakdowns.
+
+**Session memory.** Ask Portuondo "do you remember what we talked about last night?" and he does. Every conversation is saved privately for the person it belongs to and summarized once the session has gone quiet. Each agent's prompt then carries its own recent sessions with whoever it's talking to, and only those: Quark never hears what you told the doctor, and nobody else in the house gets your sessions recalled to them. When the house can't tell who is speaking, a setting decides (default: don't save or recall).
 
 ### Per-Person Room Identity
 
@@ -112,7 +114,7 @@ Every `ai_*` boolean toggle change is tracked with source attribution. `toggle_a
 
 ### Cross-User Memory Isolation (QS-5)
 
-L2 memory entries have an `owner` column with structural access control. Non-owner queries see key, scope, and tags but values are replaced with `[restricted]`. `resolve_memory_owner_with_confidence()` gates writes during dual-occupancy: when the identity confidence gap between the two persons is below 20 points, the system returns `identity_uncertain` and agents are instructed to ask who's speaking before saving personal data. Hot context injects privacy guidance to all agents. 1,663 legacy entries migrated with zero unassigned user-scoped entries remaining.
+L2 memory entries have an `owner` column with structural access control. Non-owner queries see key, scope, and tags but values are replaced with `[restricted]`. `resolve_memory_owner_with_confidence()` gates writes during dual-occupancy: when the identity confidence gap between the two persons is below 20 points, the system returns `identity_uncertain` and agents are instructed to ask who's speaking before saving personal data. Hot context injects privacy guidance to all agents. 1,663 legacy entries migrated with zero unassigned user-scoped entries remaining. Conversation history and its summaries follow a stricter rule than the identity-confidence gap: with one person home they're theirs, and when the house can't tell who is speaking the session-memory setting decides, since a presence gap says nothing about who is actually talking.
 
 ### Budget Tracking & Sustainability
 

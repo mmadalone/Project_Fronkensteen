@@ -324,14 +324,18 @@ def _extract_speech_from_response(resp: dict) -> str:
 
 async def _l2_set(
     key: str, value: str, tags: str,
-    scope: str = "user", expiration_days: int = 3,
+    scope: str = "user", expiration_days: int = 3, owner: str = "",
 ) -> bool:
-    """Write entry to L2 via memory_set. Returns True on success."""
+    """Write entry to L2 via memory_set. Returns True on success.
+
+    owner: slug of the person the row is about (the slug in its key).
+    "" lets memory_set resolve the owner, as before.
+    """
     try:
         result = pyscript.memory_set(  # noqa: F821
             key=key, value=value, scope=scope,
             expiration_days=expiration_days,
-            tags=tags, force_new=True,
+            tags=tags, force_new=True, owner=owner,
         )
         resp = await result
         return resp is not None and resp.get("status") == "ok"
@@ -683,7 +687,7 @@ async def _process_email(
     # Write individual email to L2
     l2_ok = await _l2_set(
         key=l2_key, value=l2_value, tags=l2_tags,
-        scope="user", expiration_days=3,
+        scope="user", expiration_days=3, owner=person,
     )
 
     # Increment counter
@@ -694,6 +698,7 @@ async def _process_email(
     await _l2_set(
         key=f"email_priority_count:{person}", value=str(new_count),
         tags=f"email {person} count", scope="user", expiration_days=1,
+        owner=person,
     )
 
     # Update last priority subject
@@ -743,7 +748,10 @@ async def _process_email(
                 prompt = EMAIL_ANNOUNCE_PROMPT.format(text=raw_text)
                 conv_resp = await hass.services.async_call(  # noqa: F821
                     "conversation", "process",
-                    {"agent_id": agent_entity, "text": prompt},
+                    # [MARKER] prefix (style guide 8, Pattern 7b): assist_tts_reroute
+                    # answers any conversation.process text that does not start
+                    # with '[' a second time, as if it were a UC3 voice command.
+                    {"agent_id": agent_entity, "text": "[EMAIL ALERT] " + prompt},
                     blocking=True,
                     return_response=True,
                 )
@@ -962,6 +970,7 @@ async def email_clear_count(current_count: int = -1):
         await _l2_set(
             key=f"email_priority_count:{person}", value="0",
             tags=f"email {person} count", scope="user", expiration_days=1,
+            owner=person,
         )
 
     elapsed = round((time.monotonic() - t_start) * 1000, 1)
@@ -1106,6 +1115,7 @@ async def email_promote_midnight():
         await _l2_set(
             key=f"email_priority_count:{person}", value="0",
             tags=f"email {person} count", scope="user", expiration_days=1,
+            owner=person,
         )
 
     await _check_imap_health()

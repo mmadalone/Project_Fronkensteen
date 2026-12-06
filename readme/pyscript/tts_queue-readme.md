@@ -38,6 +38,8 @@ Routes all TTS speech and media playback through a priority queue with presence-
 - `_play_media(speaker, media_file)` -- Raw audio file playback via `media_player.play_media`.
 - `_play_item(item)` -- Process a single queue item: resolve cache, set volume, play TTS or media, wait for completion. Includes ElevenLabs credit gate (swaps to HA Cloud when fallback active or credits below floor).
 - `_wait_for_playback_done(speaker)` -- Poll speaker state until idle/off with configurable timeout.
+- `_wait_announce_edge(speaker, est_secs, gen_buf)` -- For announce-native items on ESPHome players: wait for the speaker to start playing, then end the item on its `playing → idle` edge (0.3 s debounce). Returns `(done, seconds_spent)`; `done=False` falls back to the text-length estimate.
+- `_discover_esphome_players_sync(registry_file)` -- Read the entity registry for `media_player` entities on the `esphome` platform (startup). `@pyscript_executor`.
 - `_stop_playback(speaker)` -- Stop playback on one or multiple speakers.
 
 ### Queue Management
@@ -99,3 +101,4 @@ Pairs with `packages/ai_tts_queue.yaml` (kill switch, default speaker, playback 
 - **Cache tiers**: static (90-day expiry), daily (cleaned daily), session (cleaned daily), none (no caching). Cache check before TTS generation to avoid duplicate API calls.
 - **Budget persistence**: Counters saved to L2 every 30 minutes and at midnight. Restored from L2 on startup with 3-attempt exponential backoff.
 - **Deferred queue**: Items queued during phone calls are deferred and flushed back when the call ends.
+- **When an announcement counts as finished**: announce-native items normally wait a text-length estimate (`max(2, chars / 11) + generation buffer`), extended while the speaker still reports playing. That estimate overshoots by 4–8 s on short lines, and everything that waits for the queue to go idle (handoff greetings, farewells, notifications) waited with it. **ESPHome media players** (found at startup by registry platform, no hardcoded IDs) report `playing → idle` at the real end of an announcement, so for them the item ends on that edge: about 0.3 s after the audio stops. That applies only when the start of playback was seen and the speaker was not already playing something before (music underneath never leaves `playing`). Sonos and other announce-capable players keep the estimate, because their state during announcements is not reliable. The worst case is unchanged (estimate + playback timeout).

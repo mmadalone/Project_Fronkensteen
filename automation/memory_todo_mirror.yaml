@@ -1,31 +1,88 @@
 blueprint:
   name: "AI Memory – Todo List Mirror"
   description: |
-    ## Version 1.0
+    ![Image](https://raw.githubusercontent.com/mmadalone/Project_Fronkensteen/main/images/header/memory_todo_mirror-header.jpeg)
+
+    ## Version 1.1
 
     Bidirectional sync between L2 memory and a native HA todo list.
 
-    **L2→todo:** Mirrors matching memory entries to the todo list.
-    Users can browse memories in the sidebar, companion app, and Assist.
+    ### Recent changes
+    - **v1.1:** Mirror shared rows by default; edits keep expiry and owner
+    - **v1.0:** Initial version
 
-    **todo→L2:** New items added to the todo list (without L2 marker)
-    are automatically created as L2 memory entries on next sync.
+    **Privacy warning:** every Home Assistant user can open this list.
+    If the todo entity is exposed to Assist (Settings → Voice assistants
+    → Expose; HA exposes new to-do lists by default), Assist can read
+    every item, add items and tick them, by voice or through any agent
+    that uses the Assist API. Keep the Shared filter unless everyone may
+    see each person's memories.
 
-    **Completion = Delete:** Checking off a synced item deletes the
-    L2 entry and removes the todo item.
+    **L2→todo:** mirrors shared memories (household and couple scope) by
+    default. The Agent, User and All filters also mirror each person's
+    private memories, and everyone who can see the list can read them.
+    Module runtime data (budgets, away tables, play counts, caches, raw
+    logs) is never mirrored. Dated per-event logs are mirrored only if
+    you turn them on in ② Filters.
+
+    **Edits:** in the item's description, edit the text below the blank
+    line that follows the [L2:…] marker line, and keep that blank line.
+    Only the memory's value changes; its expiry, owner, scope and tags
+    stay as they were. If you remove that blank line or empty the text,
+    the edit is discarded and the memory's value comes back. If the
+    memory's own writer changed it since the last sync, the writer wins
+    and the edit is dropped with a warning in the log; so is an edit on
+    a memory that leaves the list before the next sync (a filter change,
+    Max items, expiry or a forget). Changes to the title or to the marker
+    line are undone at the next sync. Removing the marker line turns the
+    item into a new memory (its title becomes the value) and the original
+    comes back as a new item. Items created by v1.0 carry no value hash,
+    so at the first sync after the upgrade an edit still pending on one
+    of them is discarded.
+
+    **Ticking an item:** the memory is forgotten at the first sync after
+    a 25-minute undo window (30–60 minutes after the tick at the default
+    30-minute interval), if its value has not changed and it is not a
+    private memory the currently identified person may not read. Un-tick
+    the item before then to cancel. Ticking an item discards any change
+    made to it since the last sync. A tick that cannot be honoured never
+    forgets the memory: the item is un-ticked, or dropped if the memory
+    no longer belongs in the list. Deleting an item never forgets
+    anything: it comes back at the next sync. Turn this off in ③ to make
+    ticks harmless.
+
+    **todo→L2:** an item typed into the list becomes a memory at the next
+    sync. It is stored as household (as user with the User filter; with
+    the Agent or All filter, as ③ sets), so it stays in the list, unless
+    a filter in ② leaves it out: a Tag filter, Search query or extra
+    hidden prefix, or Max age or the Owner filter when the item is linked
+    to an older or ownerless memory. It is then stored or linked, but
+    leaves the list at the next sync. It never overwrites a memory that
+    exists when the sync checks the key: it takes the first key (for
+    an item "Buy milk": todo_buy_milk, todo_buy_milk_2, todo_buy_milk_3
+    and so on) that is free, or that holds a live memory with the same
+    text stored from the list with the scope this filter stores (and
+    may be read). In that case the item is linked to that memory, so
+    typing it twice leaves one item. A key whose item is ticked and
+    waiting to be forgotten is skipped. At the next sync the title is
+    rebuilt from the memory's date and key, for example
+    "Nov 03 18:02 — Todo Buy Milk 2".
 
     PREREQUISITES
     -------------
     - Pyscript integration with memory.py deployed
     - Local To-do integration added via UI (Settings → Integrations)
-    - A todo list entity created (e.g. "AI Memory" → todo.ai_memory)
+    - A todo list entity created (e.g. "AI Memory" → todo.ai_memory).
+      It must support item descriptions (Local To-do does); the sync
+      refuses a list that does not.
 
     HOW TO USE
     ----------
     1. Add Local To-do integration → create "AI Memory" list
-    2. Create an automation from this blueprint
-    3. Configure filters and sync interval
-    4. Memories appear in your todo list within one sync cycle
+    2. Decide whether Assist may use the list (see the privacy warning)
+    3. Create an automation from this blueprint
+    4. Configure filters and sync interval
+    5. Memories appear in your todo list within one sync cycle
 
   domain: automation
   author: Madalone + Assistant
@@ -44,7 +101,10 @@ blueprint:
       input:
         todo_entity:
           name: "Todo list entity"
-          description: "The todo entity to mirror memories to."
+          description: >-
+            The todo entity to mirror memories to. It must support item
+            descriptions (Local To-do does); the sync refuses a list that
+            does not. Every Home Assistant user can see this list.
           selector:
             entity:
               domain: todo
@@ -52,8 +112,8 @@ blueprint:
         sync_interval:
           name: "Sync interval (minutes)"
           description: >-
-            How often to run the sync (time_pattern divisor).
-            /30 = every 30 minutes, /60 = every hour, etc.
+            How often to run the sync (time_pattern minutes). /30 = every
+            30 minutes, 0 = once an hour (at minute 0).
           default: "/30"
           selector:
             select:
@@ -62,7 +122,7 @@ blueprint:
                 - "/10"
                 - "/15"
                 - "/30"
-                - "/60"
+                - "0"
 
     # =========================================================================
     # ② FILTERS
@@ -74,18 +134,39 @@ blueprint:
       input:
         scope_filter:
           name: "Scope filter"
-          description: "Only sync entries with this scope. 'all' includes everything."
-          default: "all"
+          description: >-
+            Which memories appear in the list. Everyone who can open Home
+            Assistant sees the list, and so does Assist when the list is
+            exposed to it. Shared (the default) mirrors household and couple
+            memories only. Agent and All add private per-person memories
+            (user scope), such as one person's preferences, and User shows
+            only those; they are then visible to everyone who can see the
+            list. Module runtime data is never mirrored. An unknown value
+            falls back to Shared.
+          default: "shared"
           selector:
             select:
               options:
-                - all
-                - user
-                - household
+                - label: "Shared — household and couple memories only (default)"
+                  value: shared
+                - label: "Agent — shared plus PRIVATE per-person memories"
+                  value: agent
+                - label: "User — PRIVATE per-person memories only"
+                  value: user
+                - label: "Household — household memories only"
+                  value: household
+                - label: "All — every scope, PRIVATE memories included"
+                  value: all
 
         owner_filter:
           name: "Owner filter"
-          description: "Optional: only sync entries owned by this person."
+          description: >-
+            Optional. With the Agent, User or All filter, mirror only the
+            private memories that belong to this person; typed items stored
+            as private memories (see ③) are stored as this person's too.
+            Shared memories are not affected, and with the Shared or
+            Household filter this setting does nothing. It does not make the
+            list private: everyone who can see the list sees these memories.
           default: ""
           selector:
             entity:
@@ -124,11 +205,38 @@ blueprint:
               max: 200
 
         include_important:
-          name: "Always include important entries"
-          description: "Always sync entries tagged 'remember' or 'important' regardless of filters."
+          name: "Include important entries"
+          description: >-
+            Also add up to 20 memories found by a search for "remember
+            important" (in key, value or tags). They still have to pass the
+            other filters and come after the other rows, so Max items can
+            cut them.
           default: true
           selector:
             boolean: {}
+
+        include_event_logs:
+          name: "Include dated event logs"
+          description: >-
+            Also mirror dated per-event rows: one row per watch or listen
+            session, sleep or meal (keys like watch_YYYY_MM_DD_N). Off by
+            default because there can be hundreds of them, enough to fill
+            the list. The scope filter still applies, and most of these
+            rows are private (user scope), so with Shared this adds little.
+          default: false
+          selector:
+            boolean: {}
+
+        exclude_prefixes:
+          name: "Extra key prefixes to hide"
+          description: >-
+            Comma-separated memory key prefixes to keep out of the list, on
+            top of the built-in module families. Match the stored keys,
+            which use underscores (watch_summary_, not watch:). Leave empty
+            for none.
+          default: ""
+          selector:
+            text: {}
 
     # =========================================================================
     # ③ BIDIRECTIONAL
@@ -140,13 +248,44 @@ blueprint:
       input:
         default_scope:
           name: "Default scope for user items"
-          description: "Scope assigned when a user-created todo item syncs to L2."
+          description: >-
+            Scope for an item someone types into the list, when it is stored
+            as a memory. The list cannot tell who typed it. With the Shared
+            or Household filter, typed items are always stored as household,
+            so they stay in the list; with the User filter, always as user.
+            This setting decides only for the Agent and All filters. A user
+            item belongs to the Owner filter person, or else to the person
+            Home Assistant identifies as active; while that is uncertain,
+            an item that needs a new memory waits for the next sync.
           default: "user"
           selector:
             select:
               options:
-                - user
-                - household
+                - label: "User — stored as one person's PRIVATE memory"
+                  value: user
+                - label: "Household — stored as a shared memory"
+                  value: household
+
+        delete_on_complete:
+          name: "Ticking an item forgets the memory"
+          description: >-
+            On: ticking a mirrored item forgets that memory at the first
+            sync after a 25-minute undo window (30–60 minutes after the tick
+            at the default interval). Un-tick the item before then to
+            cancel. If the memory changed since the list showed it, or it is
+            a private memory the currently identified person may not read,
+            the item is un-ticked and nothing is forgotten. Ticking an item
+            discards any change made to it since the last sync. When the
+            list is exposed to Assist, a voice command or agent can tick
+            items too. Off: nothing is forgotten, and every tick is undone
+            at the next sync. An item whose memory is gone or expired, or
+            now left out by the Scope or Owner filter, the event-log setting
+            or a hidden prefix, is removed instead; one that another ②
+            filter leaves out is un-ticked and leaves the list at the next
+            sync.
+          default: true
+          selector:
+            boolean: {}
 
     # =========================================================================
     # ④ SAFETY
@@ -159,7 +298,7 @@ blueprint:
         kill_switch:
           name: "Kill switch"
           description: "When ON, sync is disabled."
-          default: {}
+          default: ""
           selector:
             entity:
               domain: input_boolean
@@ -238,12 +377,16 @@ actions:
     data:
       todo_entity: !input todo_entity
       scope_filter: !input scope_filter
+      owner_filter: !input owner_filter
       tag_filter: !input tag_filter
       query_filter: !input query_filter
       max_age_days: !input max_age_days
       max_items: !input max_items
       include_important: !input include_important
       default_scope: !input default_scope
+      include_event_logs: !input include_event_logs
+      exclude_prefixes: !input exclude_prefixes
+      delete_on_complete: !input delete_on_complete
     response_variable: result
     continue_on_error: true
 
@@ -251,9 +394,22 @@ actions:
     action: system_log.write
     data:
       message: >-
+        {%- if result is not defined -%}
+        memory_todo_mirror: the sync step failed with no response (see the
+        automation trace)
+        {%- elif (result.status | default('ok')) != 'ok' -%}
+        memory_todo_mirror: the sync returned an error:
+        {{ result.error | default('unknown') }}
+        {%- else -%}
         memory_todo_mirror: +{{ result.added_to_todo | default(0) }} todo,
+        ~{{ result.updated_todo | default(0) }} todo,
         -{{ result.removed_from_todo | default(0) }} todo,
         +{{ result.added_to_l2 | default(0) }} L2,
-        -{{ result.deleted_from_l2 | default(0) }} L2
+        -{{ result.deleted_from_l2 | default(0) }} L2,
+        edit→L2 {{ result.edited_in_l2 | default(0) }},
+        conflicts {{ result.conflicts | default(0) }},
+        pending deletes {{ result.pending_deletes | default(0) }},
+        refused deletes {{ result.refused_deletes | default(0) }}
+        {%- endif -%}
       level: info
     continue_on_error: true

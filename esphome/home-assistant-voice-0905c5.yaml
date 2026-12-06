@@ -33,16 +33,15 @@ micro_wake_word:
     - id: yo_rick
       model: yo_rick.json
 
-globals:
-  - id: dup_wake_retries
-    type: int
-    initial_value: '0'
-
 voice_assistant:
-  noise_suppression_level: 3
-  auto_gain: 31 dbfs
+  # noise_suppression_level / auto_gain: left at the stock 0 / 0 on purpose.
+  # Since HA 2026.12, HA applies them on top of the XMOS chip's own processing.
 
-  # ── Self-healing: duplicate_wake_up recovery ───────────────────
+  # ── Report pipeline errors to HA ───────────────────────────────
+  # The stock package already ignores duplicate_wake_up_detected and
+  # stt-no-text-recognized. Do NOT retry with voice_assistant.start_continuous:
+  # it switches the firmware into continuous mode, which reopens the mic every
+  # time it goes idle until a reboot (mic loop, 2026-12-05).
   on_error:
     - homeassistant.event:
         event: esphome.voice_error
@@ -50,17 +49,6 @@ voice_assistant:
           satellite: ${name}
           error_code: !lambda 'return code;'
           error_message: !lambda 'return message;'
-    - if:
-        condition:
-          lambda: 'return code == "duplicate_wake_up_detected" && id(dup_wake_retries) < 3;'
-        then:
-          - lambda: 'id(dup_wake_retries)++;'
-          - delay: 2s
-          - voice_assistant.start_continuous:
-
-  # ── Reset retry counter on successful pipeline ─────────────────
-  on_start:
-    - lambda: 'id(dup_wake_retries) = 0;'
 
   # ── "Speaker done" signal (best available on Voice PE) ──────────
   # on_idle fires when the voice_assistant state machine goes idle.

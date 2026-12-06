@@ -184,6 +184,8 @@ _STARTUP_SENSORS = [
     ("sensor.ai_radio_klara_now_playing", "idle", "mdi:radio-tower", "AI Radio Klara Now Playing"),
     # Each person's Companion App phone sensors (person_phones.py)
     ("sensor.ai_person_phones", "0", "mdi:cellphone-link", "AI Person Phones"),
+    # Each agent's own past sessions with this person (memory.py, 2026-12-06)
+    ("sensor.ai_session_memory", "none", "mdi:account-lock", "AI Session Memory"),
 ]
 
 

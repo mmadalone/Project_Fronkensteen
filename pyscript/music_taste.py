@@ -3,6 +3,11 @@
 Logs what gets played (MA state triggers), pulls Spotify taste analytics
 (SpotifyPlus daily), merges both into a unified taste profile on
 sensor.ai_music_taste_status, and stores everything in L2 memory.
+
+Each music_play row also counts its plays per audience in a "by" map: who
+was home for the play (one person slug, or a sorted comma-joined set),
+"_unknown" when nobody was, and "_legacy" for plays logged before the row
+had the map. "plays" stays the total, and the map always adds up to it.
 """
 
 import asyncio
@@ -13,7 +18,13 @@ import unicodedata
 from datetime import UTC, datetime
 from typing import Any
 
-from shared_utils import build_result_entity_name, load_entity_config, reload_entity_config
+from shared_utils import (
+    attribution_owner,
+    build_result_entity_name,
+    load_entity_config,
+    present_persons,
+    reload_entity_config,
+)
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
@@ -23,6 +34,9 @@ KILL_SWITCH = "input_boolean.ai_music_taste_enabled"
 L2_SPOTIFY_EXPIRY = 30  # days
 L2_PROFILE_EXPIRY = 30  # days
 PROFILE_KEY = "music_taste:profile"
+# Audience labels of a music_play row's "by" map that name no person.
+BY_LEGACY = "_legacy"    # plays logged before the row had a "by" map
+BY_UNKNOWN = "_unknown"  # nobody's phone was home
 # The genre summary last published on the sensor, saved so a restart restores it
 # instead of dropping the hot context back to the raw profile until the next
 # 04:30 aggregation. Runtime state, so a JSON file: memory.db is what agents
@@ -97,6 +111,42 @@ def _normalize(text: str) -> str:
 
 def _title_hash(title: str) -> str:
     return hashlib.md5(title.encode()).hexdigest()[:8]  # noqa: S324
+
+
+def _play_count(value) -> int:
+    """A stored play count as an int >= 0. Anything unreadable counts as 0."""
+    try:
+        n = int(float(value or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return n if n > 0 else 0
+
+
+def _audience_counts(raw, total: int) -> dict:
+    """A play row's per-audience counts ("by"), made to add up to its total.
+
+    raw is the stored "by" map, or None for a row written before it existed.
+    Unreadable and non-positive counts are dropped. Plays the map does not
+    account for (all of them, for an old row) go to "_legacy", the rule
+    Phase 1 applies when it migrates the map. A map that claims more plays
+    than the total cannot be trusted and is replaced by "_legacy". The total
+    ("plays") is never changed here.
+    """
+    counts = {}
+    if isinstance(raw, dict):
+        for label, n in raw.items():
+            c = _play_count(n)
+            if label and c > 0:
+                counts[str(label)] = c
+    counted = 0
+    for c in counts.values():
+        counted += c
+    if counted > total:
+        counts = {}
+        counted = 0
+    if total > counted:
+        counts[BY_LEGACY] = counts.get(BY_LEGACY, 0) + (total - counted)
+    return counts
 
 
 def _is_enabled() -> bool:
@@ -205,7 +255,12 @@ async def _l2_search(query: str, limit: int = 50) -> list[dict[str, Any]]:
 # ── 2A: Real-Time Play Logging ──────────────────────────────────────────────
 
 async def _log_play(entity_id: str, artist: str, title: str) -> bool:
-    """Shared play-logging: dedup → L2 write → log. Returns True if logged."""
+    """Shared play-logging: dedup → L2 write → log. Returns True if logged.
+
+    The play also counts toward its audience in the row's "by" map: the
+    persons home now (attribution_owner(present_persons())), or "_unknown".
+    A row without the map first moves its earlier plays to "_legacy".
+    """
     artist_norm = _normalize(artist)
     title_norm = _normalize(title)
     dedup_key = f"{artist_norm}:{title_norm}"
@@ -226,6 +281,9 @@ async def _log_play(entity_id: str, artist: str, title: str) -> bool:
     # Determine room from entity
     room = entity_id.replace("media_player.", "").replace("_ma", "").replace("_", " ").title()
 
+    # Audience: who was home for this play (per-person taste, decision 3)
+    who = attribution_owner(present_persons()) or BY_UNKNOWN
+
     # L2 key
     thash = _title_hash(title_norm)
     l2_key = f"music_play:{artist_norm}:{thash}"
@@ -235,13 +293,17 @@ async def _log_play(entity_id: str, artist: str, title: str) -> bool:
     if existing and existing.get("status") == "ok" and existing.get("value"):
         try:
             data = json.loads(existing["value"])
-            data["plays"] = data.get("plays", 0) + 1
+            prev = _play_count(data.get("plays", 0))
+            by = _audience_counts(data.get("by"), prev)
+            by[who] = by.get(who, 0) + 1
+            data["plays"] = prev + 1
+            data["by"] = by
             data["last_played"] = _now_iso()
             rooms = data.get("rooms", [])
             if room not in rooms:
                 rooms.append(room)
             data["rooms"] = rooms
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
             data = {
                 "artist": artist,
                 "title": title,
@@ -249,6 +311,7 @@ async def _log_play(entity_id: str, artist: str, title: str) -> bool:
                 "last_played": _now_iso(),
                 "source": "music_assistant",
                 "rooms": [room],
+                "by": {who: 1},
             }
     else:
         data = {
@@ -258,6 +321,7 @@ async def _log_play(entity_id: str, artist: str, title: str) -> bool:
             "last_played": _now_iso(),
             "source": "music_assistant",
             "rooms": [room],
+            "by": {who: 1},
         }
 
     play_expiry = _helper_int("input_number.ai_music_play_expiry_days", 365)
@@ -269,7 +333,7 @@ async def _log_play(entity_id: str, artist: str, title: str) -> bool:
         expiration_days=play_expiry,
     )
     if ok:
-        log.info(f"music_taste: logged {artist} — {title} (plays={data['plays']}, room={room})")  # noqa: F821
+        log.info(f"music_taste: logged {artist} — {title} (plays={data['plays']}, room={room}, audience={who})")  # noqa: F821
     return ok
 
 
@@ -616,6 +680,7 @@ async def _daily_aggregate():
 @time_trigger("startup")  # noqa: F821
 async def _startup():
     """Restore taste profile from L2 on startup."""
+    global _media_triggers
     task.sleep(10)  # noqa: F821
     await asyncio.to_thread(reload_entity_config)
 
@@ -623,7 +688,6 @@ async def _startup():
     _set_result("idle", op="startup", message="initializing")
 
     # Register media player triggers dynamically from config
-    global _media_triggers
     players = _get_ma_players()
     _media_triggers = [_media_trigger_factory(p) for p in players]
     log.info(f"music_taste: registered {len(_media_triggers)} media player triggers")  # noqa: F821

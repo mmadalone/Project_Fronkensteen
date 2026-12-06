@@ -173,7 +173,7 @@ Switches the active voice assistant pipeline on a satellite when a user requests
 | `privacy_tier` | `t2` | Privacy gate tier (off / t1 / t2 / t3) |
 | `privacy_gate_enabled` | `input_boolean.ai_privacy_gate_enabled` | Privacy gate toggle |
 | `privacy_gate_mode` | `input_select.ai_privacy_gate_mode` | Privacy gate behavior |
-| `privacy_gate_person` | `person.miquel` | Person entity for tier suppression lookups |
+| `privacy_gate_person` | `""` | Person entity for tier suppression lookups (pick the person this satellite's privacy gate applies to) |
 
 </details>
 
@@ -199,6 +199,8 @@ Switches the active voice assistant pipeline on a satellite when a user requests
 - **Watchdog:** Third trigger fires if `ai_handoff_pending` stays non-empty for 30 seconds, clearing the stuck flag.
 - **LLM lines modes:** `static` is zero-risk (no LLM calls). `pipeline_agent` resolves the pipeline's conversation agent via `dispatcher_resolve_engine`. `conversation_agent` lets you pick manually. Both LLM modes carry re-entry risk on Standard agents.
 - **Template safety:** All Jinja templates use `| default()` guards for unavailable/unknown states.
+- **Greeting → mic timing:** after queuing the greeting, the blueprint first waits for the speaker to *start* playing, then for the TTS queue to drain, then for playback to finish, and only then applies the echo buffer and opens the mic. (Waiting for "start playing" after the queue had drained always burned its 5 s timeout, because by then the greeting was over.) Together with `tts_queue.py` ending ESPHome announcements on the real end of playback, the mic opens about 2.5–3 s after the greeting ends; it used to take about 14 s.
+- **A new conversation on each assistant change:** `voice_handoff.py` starts a fresh HA conversation on the satellite whenever its assistant select changes (including this blueprint's restore), so a follow-up question asked by the previous agent can't route the next wake-word turn back to it. See the [pyscript README](../pyscript/voice_handoff-readme.md).
 
 ## Author
 

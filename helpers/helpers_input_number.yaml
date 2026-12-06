@@ -444,3 +444,14 @@ ai_echo_guard_window_s:
   mode: box
   unit_of_measurement: "s"
   icon: mdi:timer-outline
+
+# Quiet time after which a conversation counts as finished and gets its own
+# summary (conversation_sensor.py). Default 15, seeded once. (2026-12-06)
+ai_conversation_session_gap_minutes:
+  name: "AI Conversation - Session Gap"
+  icon: mdi:timer-sand
+  min: 5
+  max: 120
+  step: 1
+  mode: box
+  unit_of_measurement: min

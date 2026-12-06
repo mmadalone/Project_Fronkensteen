@@ -305,14 +305,18 @@ def _mark_done(user: str, category: str, key: str) -> None:
 
 async def _l2_set(
     key: str, value: str, tags: str,
-    scope: str = "user", expiration_days: int = 365,
+    scope: str = "user", expiration_days: int = 365, owner: str = "",
 ) -> bool:
-    """Write preference to L2. Long expiry — preferences are semi-permanent."""
+    """Write preference to L2. Long expiry — preferences are semi-permanent.
+
+    owner: slug of the person the row is about (the slug in its key).
+    "" lets memory_set resolve the owner, as before.
+    """
     try:
         result = pyscript.memory_set(  # noqa: F821
             key=key, value=value, scope=scope,
             expiration_days=expiration_days,
-            tags=tags, force_new=True,
+            tags=tags, force_new=True, owner=owner,
         )
         resp = await result
         return resp is not None and resp.get("status") == "ok"
@@ -442,7 +446,7 @@ async def _save_preference(
     # ── Fallback: L2 memory ──
     l2_key = f"preference:{cat_lower}:{key_lower}:{user_lower}"
     l2_tags = f"preference {cat_lower} {user_lower}"
-    ok = await _l2_set(l2_key, value, l2_tags)
+    ok = await _l2_set(l2_key, value, l2_tags, owner=user_lower)
     if ok:
         _mark_done(user_lower, cat_lower, key_lower)
     return {
@@ -536,7 +540,7 @@ async def user_interview_save(
             })
             await _l2_set(_log_key, _log_val,
                           tags=f"interview exchange {user.lower().strip()}",
-                          expiration_days=30)
+                          expiration_days=30, owner=user.lower().strip())
         except Exception:
             pass
 
@@ -734,7 +738,7 @@ async def user_interview_preseed(user: str = ""):
 
     try:
         result = pyscript.memory_search(  # noqa: F821
-            query=f"preference {user_lower}", limit=50,
+            query=f"preference {user_lower}", limit=50, owner=user_lower,
         )
         resp = await result
         l2_results = resp if isinstance(resp, list) else resp.get("results", [])
@@ -815,7 +819,7 @@ async def user_interview_exchanges(user: str = "", limit: int = 20):
         user = _get_first_person()
     user_lower = user.lower().strip()
     result = pyscript.memory_search(  # noqa: F821
-        query=f"interview exchange {user_lower}", limit=limit,
+        query=f"interview exchange {user_lower}", limit=limit, owner=user_lower,
     )
     resp = await result
     entries = resp if isinstance(resp, list) else resp.get("results", [])
@@ -980,7 +984,7 @@ async def user_interview_import(file: str = ""):
                     else:
                         l2_key = f"preference:{cat_lower}:{key_lower}:{user_lower}"
                         l2_tags = f"preference {cat_lower} {user_lower}"
-                        ok = await _l2_set(l2_key, val_str, l2_tags)
+                        ok = await _l2_set(l2_key, val_str, l2_tags, owner=user_lower)
 
                 if ok:
                     saved += 1

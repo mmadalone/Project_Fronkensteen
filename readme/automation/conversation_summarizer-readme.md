@@ -1,6 +1,8 @@
 # AI -- Conversation Summarizer (v1.1.0)
 
-Scheduled batch summarization of raw conversation responses stored in L2 memory by `conversation_sensor.py`. Groups entries by agent persona, compresses each group via LLM into a 2--3 sentence summary, and stores summaries back in L2 with configurable retention. Summaries auto-embed on the next `embedding_batch` run.
+Scheduled batch summarization of raw conversation responses stored in L2 memory by `conversation_sensor.py`. Groups entries by agent persona **and person**, compresses each group via LLM into a 2--3 sentence summary, and stores summaries back in L2 as private entries of that person, with configurable retention. Agents recall these summaries in later sessions (see [Session memory](../pyscript/memory-readme.md#session-memory-agents-recalling-their-own-past-conversations)). Summaries auto-embed on the next `embedding_batch` run.
+
+This nightly batch is the safety net: `conversation_sensor.py` also summarizes each session on its own once it has been quiet for `input_number.ai_conversation_session_gap_minutes` (default 15).
 
 ## How It Works
 
@@ -23,9 +25,10 @@ Scheduled batch summarization of raw conversation responses stored in L2 memory 
 │  conversations                    │
 │                                   │
 │  • Search L2 for unsummarized    │
-│    conversation responses         │
-│  • Filter by lookback hours       │
-│  • Group by agent persona         │
+│    conversation responses,        │
+│    reading as each person         │
+│  • Skip entries with no owner     │
+│  • Group by agent + person        │
 │  • Skip agents below min count    │
 │  • Cap at max conversations       │
 │  • Compress via LLM per agent     │
@@ -45,9 +48,9 @@ Scheduled batch summarization of raw conversation responses stored in L2 memory 
 ## Features
 
 - Scheduled batch execution at configurable time (recommendation: 03:00, 30 min before embedding batch)
-- Groups unsummarized conversation responses by agent persona
-- LLM-compressed summaries (2--3 sentences per agent per batch)
-- Configurable lookback window to only process aged entries
+- Groups unsummarized conversation responses by agent persona and person: two people's conversations never share a summary
+- LLM-compressed summaries (2--3 sentences per agent and person per batch), stored private to that person (scope `user`)
+- Each session is also summarized on its own soon after it ends (see the intro); this batch picks up whatever is left
 - Minimum conversation threshold per agent (prevents wasting LLM calls on single entries)
 - Maximum conversations cap per run (budget safeguard)
 - Three retention modes: tag sources (let TTL expire), delete sources immediately, or leave untouched
@@ -86,7 +89,7 @@ Scheduled batch summarization of raw conversation responses stored in L2 memory 
 
 | Input | Default | Description |
 |-------|---------|-------------|
-| `lookback_hours` | `36` | Only summarize conversations older than this many hours |
+| `lookback_hours` | `36` | Accepted but not applied: every unsummarized entry is eligible, whatever its age |
 | `min_conversations` | `3` | Skip agents with fewer unsummarized conversations than this |
 | `max_conversations` | `50` | Total cap on conversations processed per run (budget safeguard) |
 | `retention_mode` | `summary_and_tag` | How to handle sources after summarizing: `summary_and_tag` (tag, let TTL expire), `summary_and_delete` (remove sources), `summary_only` (leave sources untouched) |
@@ -114,6 +117,8 @@ Scheduled batch summarization of raw conversation responses stored in L2 memory 
   - `summary_and_delete`: Immediately removes source entries after summarization
   - `summary_only`: Creates summaries without modifying source entries
 - **Embedding pipeline:** Summaries auto-embed on the next `embedding_batch` run (typically 03:30), making them searchable via semantic memory queries
+- **Privacy:** conversation turns are saved private to the person the conversation belongs to (scope `user`, owner = that person). The batch reads them once per person and writes each summary with the same owner, so one person's summaries are never recalled for another. Who a conversation belongs to is decided by `shared_utils.session_people()`: with one person home it is theirs; when the house can't tell who is speaking, `input_select.ai_session_memory_when_unsure` decides (default: don't save). Entries without an owner (from before this change) are skipped and expire on their own.
+- **Service parameters** `only_agent` and `only_owner` limit a run to one agent and/or one person; the per-session summary uses them. This blueprint leaves them blank (everything).
 - **Result logging:** Writes to `conversation_sensor.summarizer` logger at `info` level with structured metrics
 - **All pyscript calls** use `continue_on_error: true`
 

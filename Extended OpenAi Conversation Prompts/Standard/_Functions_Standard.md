@@ -832,12 +832,25 @@
       Manage calendar events. Supports four operations:
       "create" — add new event. Provide summary + start_date_time (or start_date
       for all-day). Omit end times — system adds default duration.
-      "find" — search for events by title/date. Returns matching events with IDs.
+      "find" — search for events by title and/or date. To list everything on a
+      day, use start_date (YYYY-MM-DD) and leave summary empty; for a range (this
+      weekend, next week) also send end_date_time for the last day. Returns
+      matching events with IDs (uid, plus recurrence_id for one occurrence of a
+      repeating event); if a title matches nothing, nearby_matches /
+      partial_matches / other_events show what is there.
       "delete" — remove an event. Provide summary + approximate date to find it,
-      or uid if known from a previous find. For recurring events, set scope:
-      "this_instance" (default), "this_and_future", or "entire_series".
-      "edit" — modify an event. Provide summary + date to find it, then new_*
-      fields for changes (new_summary, new_start_date_time, new_location, etc.).
+      or uid if known from a previous find (with a uid, omit start_date or send
+      the event's own date). For recurring events, set scope:
+      "this_instance" (default), "this_and_future", or "entire_series". To delete
+      or edit one occurrence (or delete from one occurrence on), pass its uid +
+      recurrence_id from the find result. Use entire_series only if the user
+      wants every occurrence removed.
+      "edit" — modify an event. Provide summary + date (or uid) to find it, and
+      put every change in the new_* fields (new_summary, new_start_date_time,
+      new_start_date, new_end_date_time, new_location) or add_to_description.
+      To add to an event's notes use add_to_description; voice can't remove or
+      reword existing notes. An edited event is saved as a new copy with a new
+      uid (returned as uid): use that uid for any follow-up.
       Only supports editing single instances — series editing not available via voice.
       Format dates as YYYY-MM-DD HH:MM (24h local time). For all-day events use
       start_date (YYYY-MM-DD) instead of start_date_time — do NOT provide both.
@@ -852,22 +865,22 @@
           description: "What to do: create, find, delete, or edit"
         summary:
           type: string
-          description: "Event title (create) or search term (find/delete/edit)"
+          description: "Event title (create) or search term (find/delete/edit). For find, leave empty to list every event on the date or in the range"
         start_date_time:
           type: string
           description: "Timed event start: YYYY-MM-DD HH:MM (create, or approximate date for find/delete/edit)"
         end_date_time:
           type: string
-          description: "Timed event end: YYYY-MM-DD HH:MM (create only, optional)"
+          description: "Timed event end: YYYY-MM-DD HH:MM (create, optional), or the last day of a range for find"
         start_date:
           type: string
           description: "All-day event or date filter: YYYY-MM-DD"
         description:
           type: string
-          description: "Event description (create/edit, optional)"
+          description: "Event description (create only; to change it in an edit, use new_description)"
         location:
           type: string
-          description: "Event location (create/edit, optional)"
+          description: "Event location (create only; to change it in an edit, use new_location)"
         uid:
           type: string
           description: "Event UID from a previous find result (delete/edit — omit to auto-find by summary)"
@@ -892,34 +905,37 @@
           description: "Updated all-day date: YYYY-MM-DD (edit only)"
         new_description:
           type: string
-          description: "Updated description (edit only)"
+          description: "New description (edit only). It must keep the current description's text; to add a line use add_to_description"
+        add_to_description:
+          type: string
+          description: "Text to add at the end of the event's description, keeping what is there (edit only). Use this for 'add X to the notes'"
         new_location:
           type: string
           description: "Updated location (edit only)"
       required:
         - operation
-        - summary
   function:
     type: script
     sequence:
       - service: script.voice_calendar_event
         data:
           operation: "{{operation}}"
-          summary: "{{summary}}"
-          start_date_time: "{{start_date_time|default('')}}"
-          end_date_time: "{{end_date_time|default('')}}"
-          start_date: "{{start_date|default('')}}"
-          description: "{{description|default('')}}"
-          location: "{{location|default('')}}"
-          uid: "{{uid|default('')}}"
-          recurrence_id: "{{recurrence_id|default('')}}"
-          scope: "{{scope|default('this_instance')}}"
-          new_summary: "{{new_summary|default('')}}"
-          new_start_date_time: "{{new_start_date_time|default('')}}"
-          new_end_date_time: "{{new_end_date_time|default('')}}"
-          new_start_date: "{{new_start_date|default('')}}"
-          new_description: "{{new_description|default('')}}"
-          new_location: "{{new_location|default('')}}"
+          summary: "{{summary|default('', true)}}"
+          start_date_time: "{{start_date_time|default('', true)}}"
+          end_date_time: "{{end_date_time|default('', true)}}"
+          start_date: "{{start_date|default('', true)}}"
+          description: "{{description|default('', true)}}"
+          location: "{{location|default('', true)}}"
+          uid: "{{uid|default('', true)}}"
+          recurrence_id: "{{recurrence_id|default('', true)}}"
+          scope: "{{scope|default('this_instance', true)}}"
+          new_summary: "{{new_summary|default('', true)}}"
+          new_start_date_time: "{{new_start_date_time|default('', true)}}"
+          new_end_date_time: "{{new_end_date_time|default('', true)}}"
+          new_start_date: "{{new_start_date|default('', true)}}"
+          new_description: "{{new_description|default('', true)}}"
+          new_location: "{{new_location|default('', true)}}"
+          add_to_description: "{{add_to_description|default('', true)}}"
         response_variable: _function_result
 
 - spec:

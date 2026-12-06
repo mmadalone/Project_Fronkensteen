@@ -1078,7 +1078,10 @@ async def _deliver_briefing(
             # (same mechanism as YAML response_variable).
             conv_resp = await hass.services.async_call(  # noqa: F821
                 "conversation", "process",
-                {"agent_id": agent_entity, "text": prompt},
+                # [MARKER] prefix (style guide 8, Pattern 7b): assist_tts_reroute
+                # answers any conversation.process text that does not start
+                # with '[' a second time, as if it were a UC3 voice command.
+                {"agent_id": agent_entity, "text": "[BRIEFING] " + prompt},
                 blocking=True,
                 return_response=True,
             )

@@ -2,7 +2,7 @@
 
 # Budget Fallback -- Per-Satellite Pipeline Switch
 
-When the AI budget is exhausted (`ai_budget_fallback_active` turns ON), this blueprint saves the current pipeline for each satellite and switches to a low-cost fallback pipeline (default: Davis). When the flag turns OFF (midnight reset or manual toggle), it restores the original pipeline. One instance per satellite, following the same per-satellite pattern as `voice_handoff.yaml`.
+When the AI budget is exhausted (`ai_budget_fallback_active` turns ON), this blueprint saves the current pipeline for each satellite and switches to a low-cost fallback pipeline (default: Davis). When the flag turns OFF (the midnight reset for a daily-budget fallback, ElevenLabs credits back above the floor for a credit fallback, or a manual toggle), it restores the original pipeline. One instance per satellite, following the same per-satellite pattern as `voice_handoff.yaml`.
 
 ## How It Works
 
@@ -109,7 +109,7 @@ input_boolean.ai_budget_fallback_active
 - **JSON persistence:** Uses Jinja2 `from_json`/`to_json` with namespace-based dict construction to add/remove entries
 - **Guard clauses:** Only switches if the target pipeline exists in available options and differs from the current pipeline
 - **Error handling:** TTS announcement uses `continue_on_error: true`
-- **Recovery flow:** Midnight budget reset turns off the flag, which triggers the restore path for all satellite instances
+- **Recovery flow:** when the flag turns off, every satellite instance runs its restore path. The midnight budget reset turns it off for a daily-budget fallback; for an ElevenLabs-credit fallback, the fallback manager turns it off once credits are back above the floor (the midnight reset leaves that one on).
 
 ## Author
 

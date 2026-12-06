@@ -35,6 +35,7 @@ This package reads from a wide range of entities across the system:
 - **Focus:** `sensor.workshop_hours_today`, `input_boolean.ai_focus_mode`, `input_datetime.ai_last_meal_time`
 - **Projects:** `sensor.ai_project_hot_context_line` (`full_text` attribute for untruncated content)
 - **Memory:** `sensor.ai_memory_context` (configurable via `ai_memory_context_enabled`, `ai_memory_context_summary_limit`, `ai_memory_context_mood_limit`, `ai_memory_context_max_chars`; system-activity summaries auto-filtered)
+- **Not in the hot context:** an agent's own past sessions with the person it's talking to. They are private per agent and per person, so they live in `sensor.ai_session_memory` (one attribute per agent), and each agent's prompt reads its own attribute right after the hot context. See the [memory README](../pyscript/memory-readme.md#session-memory-agents-recalling-their-own-past-conversations).
 - **Media tracking:** `sensor.ai_media_upcoming` (attrs: `sonarr`, `radarr`, `recent_downloads`)
 - **Music taste:** `sensor.ai_music_taste_status`
 - **Away patterns:** `sensor.ai_away_prediction` (pyscript `state.set()` sensor with `predictions` attribute)

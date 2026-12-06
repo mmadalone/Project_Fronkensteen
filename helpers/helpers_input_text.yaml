@@ -239,10 +239,13 @@ ai_embedding_model:
 # ═══════════════════════════════════════════════════════════════════
 # OpenRouter model used by radio_klara.py to OCR the schedule grid
 # image. Must be a vision-capable model. Switch from the dashboard
-# without a code edit. Examples:
-#   google/gemini-2.5-flash      — fast, cheap, excellent OCR (default)
-#   openai/gpt-4o-mini           — slightly better tabular layout
-#   anthropic/claude-haiku-4-5   — strong fallback
+# without a code edit. Use an OpenRouter alias ("~" prefix) so a model
+# retirement can't break the refresh (google/gemini-2.5-flash was retired
+# 2026-12, and every refresh failed with HTTP 404). Measured 2026-12-06 on
+# the 2026-27 grid, correct time slots out of 58:
+#   ~google/gemini-flash-latest  — 55-56/58, ~$0.11-0.19 a refresh (default)
+#   google/gemini-3.8-flash      — 34-43/58, ~$0.04-0.11
+#   google/gemini-3.5-flash-lite — 28/58, ~$0.015 (no reasoning, fast)
 ai_radio_klara_vision_model:
   name: "AI Radio Klara - Vision Model"
   icon: mdi:eye-outline
@@ -454,3 +457,10 @@ ai_dispatcher_fallback_pipeline:
 # ai_system_recovery — Pending Category (reload survival)
 # ═══════════════════════════════════════════════════════════════════
 # ai_recovery_pending_category removed — migrated to sensor (state.set, Session 4)
+
+# Person slug for "Assume one person" (input_select.ai_session_memory_when_unsure).
+# Blank = input_text.ai_primary_user. (2026-12-06)
+ai_session_memory_assume_person:
+  name: "AI Session Memory - Assume Person"
+  icon: mdi:account-arrow-right
+  max: 50

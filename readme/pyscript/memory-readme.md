@@ -30,7 +30,8 @@ The central persistence layer for the entire Voice Context Architecture. Manages
 | `pyscript.memory_semantic_autolink` | `batch_size`, `threshold` | `{status, op, linked, keys_processed}` | Create `content_match` relationships between semantically similar memories via vec0 KNN. Processes embeddings without content_match edges. `supports_response="only"` |
 | `pyscript.memory_archive_browse` | `query`, `limit` | `{status, op, query, count}` | Dashboard: search archived memory and write formatted markdown to `sensor.ai_memory_archive_browse`. `supports_response="optional"` |
 | `pyscript.memory_related_browse` | `key` | `{status, op, key, count}` | Dashboard: show related entries for a key and write to `sensor.ai_memory_related_browse`. `supports_response="optional"` |
-| `pyscript.memory_context_force_refresh` | _(none)_ | `{status, op}` | Force-refresh `sensor.ai_memory_context` immediately (used at handoff time). `supports_response="optional"` |
+| `pyscript.memory_context_force_refresh` | _(none)_ | `{status, op}` | Force-refresh `sensor.ai_memory_context` (and `sensor.ai_session_memory`) immediately (used at handoff time). `supports_response="optional"` |
+| `pyscript.session_memory_refresh` | _(none)_ | `{status, op, state, people, agents}` | Rebuild `sensor.ai_session_memory` now (each agent's latest session summaries with the person the conversation belongs to). Runs on its own; call it after changing summaries by hand. `supports_response="optional"` |
 | `pyscript.memory_todo_sync` | `todo_entity`, `scope_filter`, `tag_filter`, `query_filter`, `max_age_days`, `max_items`, `include_important`, `default_scope` | `{status, op, ...}` | Bidirectional sync between L2 memory and a HA todo list. Completed synced items delete the L2 entry. `supports_response="optional"` |
 | `pyscript.budget_history_record` | `date`, `usage_usd`, `exchange_rate`, `llm_calls`, `llm_tokens`, `tts_chars`, `stt_calls`, `serper_credits`, `model_cost_eur`, `model_breakdown`, `music_generations` | `{status, op, ...}` | Record a daily usage row into `budget_history` table. Called from midnight budget reset automation. `supports_response="only"` |
 | `pyscript.budget_history_rolling` | `months` | `{status, op, ...}` | Query `budget_history` for the rolling window and update `sensor.ai_openrouter_rolling_usage`. `supports_response="only"` |
@@ -42,7 +43,8 @@ The central persistence layer for the entire Voice Context Architecture. Manages
 |---------|----------|-----------|
 | `@time_trigger("startup")` | `memory_health_check` | Runs health check, initializes sqlite-vec, reports to status sensor |
 | `@time_trigger("cron(0 3 * * *)")` | `memory_daily_housekeeping` | Daily at 03:00: purge expired entries (10-day grace), prune orphan relationships |
-| `@time_trigger("startup")`, `@time_trigger("cron(*/15 * * * *)")` | `memory_context_refresh` | Refreshes `sensor.ai_memory_context` with recent summaries and moods from L2. User-configurable: `ai_memory_context_enabled` (toggle), `ai_memory_context_summary_limit` (default 2), `ai_memory_context_mood_limit` (default 1), `ai_memory_context_max_chars` (default 80, 0=off). System-activity summaries auto-filtered via skip phrases. |
+| `@time_trigger("startup")`, `@time_trigger("cron(*/15 * * * *)")` | `memory_context_refresh` | Refreshes `sensor.ai_memory_context` with recent summaries and moods from L2. User-configurable: `ai_memory_context_enabled` (toggle), `ai_memory_context_summary_limit` (default 2), `ai_memory_context_mood_limit` (default 1), `ai_memory_context_max_chars` (default 80, 0=off). System-activity summaries auto-filtered via skip phrases. Also rebuilds `sensor.ai_session_memory`. |
+| `@state_trigger` on `sensor.occupancy_mode` (+ its `persons` attribute), `input_select.ai_session_memory_when_unsure`, `input_text.ai_session_memory_assume_person`, `input_text.ai_primary_user`, `input_boolean.ai_memory_context_enabled`, `input_number.ai_memory_context_summary_limit` | `_session_memory_on_change` | Rebuilds `sensor.ai_session_memory` at once when who is home or a setting changes, so a person arriving home never gets someone else's sessions in their next prompt |
 | `@time_trigger("cron(*/5 * * * *)")` | `_memory_recovery_probe` | Every 5 min: checks if DB is recoverable after a write failure, clears circuit breaker on success |
 | `@time_trigger("startup")`, `@time_trigger("cron(5 0 * * *)")` | `budget_history_auto_refresh` | On startup and daily at 00:05: refreshes rolling budget usage sensor |
 | `@state_trigger("input_number.ai_budget_rolling_months")` | `budget_history_window_change` | Re-queries rolling budget when the window size helper changes |
@@ -78,6 +80,7 @@ The central persistence layer for the entire Voice Context Architecture. Manages
 - `input_number.ai_memory_context_summary_limit` — Max summaries in L1 context (default: 2)
 - `input_number.ai_memory_context_mood_limit` — Max moods in L1 context (default: 1)
 - `input_number.ai_memory_context_max_chars` — Per-entry truncation limit (default: 80, 0=no truncation)
+- `input_select.ai_session_memory_when_unsure` / `input_text.ai_session_memory_assume_person` / `input_text.ai_primary_user` / `sensor.occupancy_mode` — decide whose sessions are recalled (see Session memory below)
 
 ## Package Pairing
 
@@ -102,3 +105,19 @@ Pairs with `packages/ai_memory.yaml` which defines all memory-related helpers, t
 - Retry pattern: all DB operations retry once with a forced schema rebuild on `sqlite3.OperationalError`, handling cases where tables or triggers are missing after a database corruption.
 - Semantic search (I-2): optional sqlite-vec integration. When `vec0.so` is available, `memory_search` blends FTS5 scores with KNN vector similarity using the configurable blend weight. Pure semantic search is also available via `memory_semantic_search`.
 - This is the largest pyscript module (~5000 lines, 29 services). Treat it as the "database layer" -- other modules should never access `memory.db` directly.
+
+## Session memory (agents recalling their own past conversations)
+
+Each agent can recall its own earlier sessions with the person it is talking to, and nobody else's.
+
+- **Source:** `conversation_sensor.py` saves every conversation turn and a summary per (agent, person) as private entries (scope `user`, owned by that person). See the [Conversation Summarizer README](../automation/conversation_summarizer-readme.md).
+- **`sensor.ai_session_memory`:** one attribute per agent (`rick`, `quark`, `kramer`, `deadpool`, `doctor_portuondo`, taken from the `conversation summary <agent>` tag), holding that agent's latest summaries (dated, newest first) for the people the current conversation belongs to. The count follows `input_number.ai_memory_context_summary_limit`. `input_boolean.ai_memory_context_enabled` turns it off. Its state is `ok`, `empty`, `none` (nobody to recall for) or `disabled`. It is excluded from the recorder, because it holds private summaries.
+- **Prompts:** each agent's prompt reads only its own attribute, right after the hot context: `state_attr('sensor.ai_session_memory', '<agent>')`. There is no shared "all sessions" text in the hot context.
+- **Whose sessions:** decided by `shared_utils.session_people()`. Identity is presence, not voice. With one person home, the conversation is theirs. When the house can't tell who is speaking (several people home, or nobody detected), `input_select.ai_session_memory_when_unsure` decides:
+  - *Don't save or recall* (default): nothing is saved, nothing is recalled.
+  - *Save and recall for everyone home*: the session is shared by everyone home.
+  - *Assume one person*: the person in `input_text.ai_session_memory_assume_person` (blank = `input_text.ai_primary_user`).
+
+  Guest mode never saves. `resolve_memory_owner_with_confidence()` is deliberately not used for this: in dual occupancy it treats a 20-point presence-confidence gap as "certain", which says nothing about who is talking.
+- **Agents' own searches:** `memory_search` and `memory_related` apply the same rule to session summaries (`convsensor_summary_*`) when the caller names no owner, so an agent can't search up a session the injection would not show. Callers that pass an explicit `owner` (the summarizer, a user who identified themselves) are unaffected.
+- Older conversation entries without an owner (from before this feature) are never injected or summarized; they expire on their own.

@@ -216,3 +216,14 @@ ai_tts_restore_mode:
 
 
 
+
+# ── Session memory (2026-12-06) ─────────────────────────────────────────────
+# What agents save and recall when the house can't tell who is speaking
+# (several people home, or nobody detected). The first option is the default.
+ai_session_memory_when_unsure:
+  name: "AI Session Memory - When Unsure Who Is Speaking"
+  icon: mdi:account-question
+  options:
+    - "Don't save or recall"
+    - "Save and recall for everyone home"
+    - "Assume one person"

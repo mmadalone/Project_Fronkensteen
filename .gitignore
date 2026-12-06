@@ -46,3 +46,6 @@ logs/
 style-guide/update_*.py
 
 custom_components/project_fronkensteen/bundle/
+
+# Household offsite-backup jobs (MEGA S4): this box only, not part of Project Fronkensteen
+pyscript/backup_offsite_*.py

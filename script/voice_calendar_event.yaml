@@ -1,9 +1,20 @@
 blueprint:
   name: "Voice — Calendar Event (unified agent tool)"
   description: >
+    ![Image](https://raw.githubusercontent.com/mmadalone/Project_Fronkensteen/main/images/header/voice_calendar_event-header.jpeg)
+
+    # Voice — Calendar Event
+
     LLM tool wrapper: create, find, delete, and edit Google Calendar events via
     voice. Pyscript handles validation and calendar operations; blueprint handles
     TTS confirmation, memory, and whisper. Instantiate once, register as LLM tool.
+
+    ### Recent changes
+
+    - **2026-11-05:** a date sent as start_date (YYYY-MM-DD) with no time now
+    reaches find, delete and edit (it was dropped, so date questions searched
+    from today). Find also passes the end of a range (end_date_time), and
+    summary is optional so "what's on Friday?" can list the whole day.
   author: madalone
   source_url: "https://github.com/mmadalone/Project_Fronkensteen/blob/main/script/voice_calendar_event.yaml"
   domain: script
@@ -166,8 +177,8 @@ fields:
           - edit
   summary:
     name: Summary
-    description: "Event title (create) or search term (find/delete/edit)"
-    required: true
+    description: "Event title (create) or search term (find/delete/edit). Leave empty for find to list everything on a day or in a range."
+    required: false
     selector:
       text: {}
   start_date_time:
@@ -193,7 +204,7 @@ fields:
       text: {}
   description:
     name: Description
-    description: "Event description (create/edit, optional)"
+    description: "Event description (create only; to change it in an edit, use new_description)"
     required: false
     default: ""
     selector:
@@ -201,7 +212,7 @@ fields:
         multiline: true
   location:
     name: Location
-    description: "Event location (create/edit, optional)"
+    description: "Event location (create only; to change it in an edit, use new_location)"
     required: false
     default: ""
     selector:
@@ -257,7 +268,15 @@ fields:
       text: {}
   new_description:
     name: New Description
-    description: "Updated description (edit only)"
+    description: "New description (edit only). It must keep the current text: voice edits can add to notes but not remove them"
+    required: false
+    default: ""
+    selector:
+      text:
+        multiline: true
+  add_to_description:
+    name: Add to Description
+    description: "Text added at the end of the event's description, keeping what is there (edit only)"
     required: false
     default: ""
     selector:
@@ -328,8 +347,8 @@ sequence:
           - action: pyscript.calendar_find_events
             data:
               summary: "{{ resolved_summary }}"
-              start_date: "{{ resolved_start_d or resolved_start_dt[:10] if resolved_start_dt | length > 0 else '' }}"
-              end_date: ""
+              start_date: "{{ resolved_start_d or resolved_start_dt[:10] }}"
+              end_date: "{{ resolved_end_dt[:10] }}"
               calendar_entity: "{{ resolved_calendar }}"
             response_variable: op_result
             continue_on_error: true
@@ -343,7 +362,7 @@ sequence:
           - action: pyscript.calendar_delete_event
             data:
               summary: "{{ resolved_summary }}"
-              start_date: "{{ resolved_start_d or resolved_start_dt[:10] if resolved_start_dt | length > 0 else '' }}"
+              start_date: "{{ resolved_start_d or resolved_start_dt[:10] }}"
               uid: "{{ resolved_uid }}"
               recurrence_id: "{{ resolved_recurrence_id }}"
               scope: "{{ resolved_scope }}"
@@ -360,7 +379,7 @@ sequence:
           - action: pyscript.calendar_edit_event
             data:
               summary: "{{ resolved_summary }}"
-              start_date: "{{ resolved_start_d or resolved_start_dt[:10] if resolved_start_dt | length > 0 else '' }}"
+              start_date: "{{ resolved_start_d or resolved_start_dt[:10] }}"
               uid: "{{ resolved_uid }}"
               recurrence_id: "{{ resolved_recurrence_id }}"
               new_summary: "{{ new_summary | default('') | trim }}"
@@ -369,6 +388,9 @@ sequence:
               new_start_date: "{{ new_start_date | default('') | trim }}"
               new_description: "{{ new_description | default('') | trim }}"
               new_location: "{{ new_location | default('') | trim }}"
+              add_to_description: "{{ add_to_description | default('') | trim }}"
+              description: "{{ resolved_description }}"
+              location: "{{ resolved_location }}"
               calendar_entity: "{{ resolved_calendar }}"
             response_variable: op_result
             continue_on_error: true
@@ -403,8 +425,8 @@ sequence:
           value: >-
             {% set r = op_result | default({}) %}
             {% if op == 'create' %}Created '{{ resolved_summary }}' on {{ r.get('start', '') }}
-            {% elif op == 'delete' %}Deleted '{{ r.get('summary', resolved_summary) }}' ({{ r.get('scope', '') }})
-            {% elif op == 'edit' %}Edited '{{ r.get('original_summary', '') }}' → '{{ r.get('summary', '') }}' at {{ r.get('start', '') }}
+            {% elif op == 'delete' %}Deleted '{{ r.get('summary', resolved_summary) }}' on {{ r.get('start', '') }} ({{ r.get('scope', '') }})
+            {% elif op == 'edit' %}Edited '{{ r.get('original_summary', '') }}' ({{ r.get('original_start', '') }}) → '{{ r.get('summary', '') }}' at {{ r.get('start', '') }}
             {% endif %}
           scope: user
           expiration_days: 30
@@ -422,12 +444,12 @@ sequence:
       - action: pyscript.agent_whisper
         data:
           agent_name: "{{ v_conversation_agent | default('system') }}"
-          user_query: "calendar {{ op }} — {{ resolved_summary }}"
+          user_query: "calendar {{ op }} — {{ (op_result | default({})).get('summary', resolved_summary) }}"
           agent_response: >-
             {% set r = op_result | default({}) %}
             {% if op == 'create' %}Created '{{ resolved_summary }}' at {{ r.get('start', '') }}
-            {% elif op == 'delete' %}Deleted '{{ r.get('summary', resolved_summary) }}' ({{ r.get('scope', '') }})
-            {% elif op == 'edit' %}Edited '{{ r.get('original_summary', '') }}' → '{{ r.get('summary', '') }}'
+            {% elif op == 'delete' %}Deleted '{{ r.get('summary', resolved_summary) }}' on {{ r.get('start', '') }} ({{ r.get('scope', '') }})
+            {% elif op == 'edit' %}Edited '{{ r.get('original_summary', '') }}' ({{ r.get('original_start', '') }}) → '{{ r.get('summary', '') }}' at {{ r.get('start', '') }}
             {% endif %}
           source: script
         response_variable: _whisper
@@ -488,9 +510,9 @@ sequence:
 
             {% set r = op_result | default({}) %}
             {% if op == 'create' %}Event: {{ resolved_summary }}, {{ r.get('start', '') }}
-            {%- if resolved_location | length > 0 %}, at {{ resolved_location }}{% endif %}
-            {% elif op == 'delete' %}Deleted: {{ r.get('summary', resolved_summary) }}, scope: {{ r.get('scope', '') }}
-            {% elif op == 'edit' %}Changed: '{{ r.get('original_summary', '') }}' → '{{ r.get('summary', '') }}', {{ r.get('start', '') }}
+            {%- if (resolved_location | string) | length > 0 %}, at {{ resolved_location }}{% endif %}
+            {% elif op == 'delete' %}Deleted: {{ r.get('summary', resolved_summary) }} ({{ r.get('start', '') }}), scope: {{ r.get('scope', '') }}{% if r.get('note') %}. {{ r.get('note') }}{% endif %}
+            {% elif op == 'edit' %}Changed: '{{ r.get('original_summary', '') }}' ({{ r.get('original_start', '') }}) → '{{ r.get('summary', '') }}', {{ r.get('start', '') }}{% if r.get('last_day') %}{% if r.get('last_day') != r.get('start') %} to {{ r.get('last_day') }}{% endif %}{% elif r.get('end') %} to {{ r.get('end') }}{% endif %}{% if r.get('location') %}, at {{ r.get('location') }}{% endif %}{% if r.get('notes') %}, notes {{ r.get('notes') }}{% endif %}
             {% endif %}
           timeout_secs: 15
         response_variable: confirm_llm
@@ -506,7 +528,7 @@ sequence:
                   and resp.speech.plain.speech is defined %}
               {{ resp.speech.plain.speech | trim }}
             {% else %}
-              Calendar event {{ op }}d: {{ resolved_summary }}.
+              Calendar event {{ op }}d: {{ (op_result | default({})).get('summary', resolved_summary) }}.
             {% endif %}
 
       # 5d. Speak confirmation

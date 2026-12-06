@@ -94,6 +94,15 @@ CONFIDENCE_MEDIUM = 5          # sample count for "medium" confidence
 L2_EXPIRATION_DAYS = 365       # pattern entries persist ~1 year (refreshed daily)
 MAX_HISTORY_PER_BUCKET = 200   # cap stored durations/returns per bucket
 
+# Key families away_rebuild_patterns may forget, as memory.py stores them
+# ("away:durations:..." becomes "away_durations_..."). Its tag searches also
+# return other modules' rows, so only keys with these prefixes are deleted.
+# away_pred_* is left to its own writer and forgets. Phase 1 moves away state
+# to JSON files and removes the delete loop.
+_REBUILD_KEY_PREFIXES = (
+    "away_durations_", "away_returns_", "away_daily_counts_", "away_last_departure_",
+)
+
 # ── I-40a: Cross-Bucket Blending (G9) ─────────────────────────────────────────
 BUCKET_CENTERS = {"late_night": 2.5, "morning": 8.5, "afternoon": 14.5, "evening": 20.5}
 BUCKET_ADJACENCY = {
@@ -936,10 +945,18 @@ async def _l2_forget(key: str) -> bool:
         return False
 
 
-async def _l2_search(query: str, limit: int = 200) -> list[dict[str, Any]]:
-    """Search L2 via memory_search. Returns empty list on failure."""
+async def _l2_search(
+    query: str, limit: int = 200, include_related: bool = False,
+) -> list[dict[str, Any]]:
+    """Search L2 via memory_search. Returns empty list on failure.
+
+    include_related defaults to False: both callers keep only away_* keys, so
+    the graph-linked rows memory_search can append are never wanted.
+    """
     try:
-        result = pyscript.memory_search(query=query, limit=limit)  # noqa: F821
+        result = pyscript.memory_search(  # noqa: F821
+            query=query, limit=limit, include_related=include_related,
+        )
         resp = await result
         if resp and resp.get("status") == "ok":
             return resp.get("results", [])
@@ -1728,16 +1745,17 @@ async def away_rebuild_patterns():
         test_mode = _is_test_mode()
         _set_result("rebuilding", operation="rebuild")
 
-        # Delete old L2 entries
+        # Delete old L2 entries (only the away families in _REBUILD_KEY_PREFIXES)
         deleted = 0
         for tag in ("away duration", "away return", "away count", "away departure"):
             results = await _l2_search(tag, limit=200)
             for entry in results:
                 key = entry.get("key", "")
-                if key:
-                    ok = await _l2_forget(key)
-                    if ok:
-                        deleted += 1
+                if not key.startswith(_REBUILD_KEY_PREFIXES):
+                    continue
+                ok = await _l2_forget(key)
+                if ok:
+                    deleted += 1
 
         # Clear local caches
         _local_duration_cache.clear()

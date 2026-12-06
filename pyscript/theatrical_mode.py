@@ -997,6 +997,7 @@ async def theatrical_mode_start(
                     scope="household",
                     expiration_days=7,
                     tags="theatrical,debate",
+                    force_new=True,
                 )
             except Exception:
                 pass
