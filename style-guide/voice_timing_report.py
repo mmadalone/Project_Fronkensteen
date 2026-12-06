@@ -34,6 +34,7 @@ system still look broken:
     tracked  — satellite followed real audio
     TIMED OUT (2s watchdog) — the bug this file exists for
     aborted audio — generation truncated; a DIFFERENT fault, do not conflate
+    system sound — a fixed-length asset (mic-open silence, chime), not a turn
 
 It refuses to report a threshold when the two populations overlap. That guard
 has already caught two flaws in its own method.
@@ -90,6 +91,33 @@ LEADIN_FIX = dt.datetime(2026, 8, 19, 2, 24)
 # looks broken. Classify, do not threshold.
 TIMER_LO, TIMER_HI = 1.85, 2.35
 ABORTED_AUDIO_S = 1.0
+
+# Sub-second playbacks are NOT short replies -- this system produces no reply
+# under ~5s of speech. Measured over 2 days (n=101) they fall into two tight
+# spikes rather than a spread:
+#
+#     0.10-0.23s   n=64   (19 of them at exactly 0.11s, 14 at 0.16s)
+#     0.80-0.89s   n=37   (13 at 0.81s, 10 at 0.83s)
+#
+# Fixed-length clusters mean fixed FILES. A truncated generation yields a
+# random spread of durations; it cannot land on 0.11s nineteen times. The
+# ~0.16s band is start_conversation's silence file opening the mic for a
+# follow-up turn -- it fires a median 2.18s after the previous reply's audio
+# ends, which is the loop's post-playback buffer.
+#
+# Counting these as failed turns is what made a working system report a 58%
+# success rate on 2026-08-20. They are not turns at all, so they leave the
+# denominator entirely. Anything short falling OUTSIDE a known band stays
+# classified as aborted -- that is the case actually worth looking at, and
+# keeping that bucket means a real truncation still surfaces.
+SYSTEM_SOUND_BANDS = ((0.05, 0.30), (0.70, 0.95))
+
+
+def _system_sound(audio_len):
+    """True if this playback matches a known fixed-length system asset."""
+    if audio_len is None:
+        return False
+    return any(lo <= audio_len <= hi for lo, hi in SYSTEM_SOUND_BANDS)
 
 
 def load_states(db: str, entity_ids: list[str], since_ts: float):
@@ -179,10 +207,16 @@ def main() -> int:
     # Only turns that actually produced audio can be judged.
     judged = [r for r in rows if r["audio_start"] is not None]
     timed_out = [r for r in judged if TIMER_LO <= r["responding"] <= TIMER_HI]
+    system = [r for r in judged
+              if r not in timed_out and _system_sound(r["audio_len"])]
     aborted = [r for r in judged
-               if r not in timed_out and r["responding"] < TIMER_LO
+               if r not in timed_out and r not in system
+               and r["responding"] < TIMER_LO
                and (r["audio_len"] or 0) < ABORTED_AUDIO_S]
-    tracked = [r for r in judged if r not in timed_out and r not in aborted]
+    tracked = [r for r in judged
+               if r not in timed_out and r not in system and r not in aborted]
+    # Only real replies belong in the success denominator.
+    replies = [r for r in judged if r not in system]
 
     print(f"Voice turn timing — last {args.days:g} day(s), {len(rows)} turns "
           f"({len(judged)} with audio)\n")
@@ -191,6 +225,8 @@ def main() -> int:
     for r in judged:
         if r in timed_out:
             verdict = "TIMED OUT (2s watchdog)"
+        elif r in system:
+            verdict = "system sound (%.2fs) — not a reply" % (r["audio_len"] or 0)
         elif r in aborted:
             verdict = "aborted audio (%.2fs)" % (r["audio_len"] or 0)
         else:
@@ -203,9 +239,12 @@ def main() -> int:
         lo = min(r["audio_start"] for r in tracked)
         hi = max(r["audio_start"] for r in tracked)
         print(f"  tracked   n={len(tracked):<4} audio started {lo:.2f}-{hi:.2f}s after TTS")
+    if system:
+        print(f"  system    n={len(system):<4} fixed-length assets (mic-open "
+              f"silence, chimes) — excluded, not turns")
     if aborted:
-        print(f"  aborted   n={len(aborted):<4} audio played <{ABORTED_AUDIO_S}s "
-              f"— truncated generation, NOT the watchdog")
+        print(f"  aborted   n={len(aborted):<4} short audio OUTSIDE the known "
+              f"asset bands — truncated generation, NOT the watchdog")
     if timed_out:
         lo = min(r["audio_start"] for r in timed_out)
         hi = max(r["audio_start"] for r in timed_out)
@@ -226,9 +265,10 @@ def main() -> int:
         print("  Margin is the thing to watch — a rising worst-case predicts "
               "failures before users notice them.")
 
-    if judged:
-        rate = 100.0 * len(tracked) / len(judged)
-        print(f"\n  success rate: {len(tracked)}/{len(judged)}  ({rate:.1f}%)")
+    if replies:
+        rate = 100.0 * len(tracked) / len(replies)
+        print(f"\n  success rate: {len(tracked)}/{len(replies)} replies  "
+              f"({rate:.1f}%)   [{len(system)} system sound(s) excluded]")
     return 0
 
 
