@@ -1239,6 +1239,12 @@ views:
       entities:
       - entity: input_text.ai_default_speaker
         name: Default Speaker (fallback)
+      - entity: input_text.ai_no_presence_speaker
+        name: No-Presence Speaker (when presence can't place you)
+      - entity: input_number.ai_presence_fallback_threshold
+        name: Presence Down When This Many Sensors Are Unavailable (0 = all)
+      - entity: binary_sensor.ai_presence_degraded
+        name: Presence Sensors Down
       - entity: input_text.ai_tts_zone_priority
         name: Zone Scan Priority (CSV)
   - type: vertical-stack

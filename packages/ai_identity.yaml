@@ -63,17 +63,23 @@ template:
 
       # True when Jessica's WiFi says home but NO FP2 zone detects a body.
       # Used by the WiFi stale automation pair (on/off).
+      # Only judged while presence works: with no zones configured, or with
+      # presence down (binary_sensor.ai_presence_degraded, ai_presence_fallback
+      # package), "no body detected" means nothing and must not mark her away.
       - name: "AI WiFi Stale Condition Jessica"
         unique_id: ai_wifi_stale_condition_jessica
         icon: mdi:wifi-alert
         state: >-
           {%- set j_wifi = is_state('device_tracker.redmi_note_14', 'home') -%}
+          {%- set z = state_attr('sensor.ai_zone_map', 'fp2_zones') or {} -%}
+          {%- set presence_works = (z | count > 0)
+               and not is_state('binary_sensor.ai_presence_degraded', 'on') -%}
           {# Occupied FP2 zones, from sensor.ai_zone_map. main_room is left out,
              as in the original zone list. #}
-          {%- set fp2_on = (state_attr('sensor.ai_zone_map', 'fp2_zones') or {}).items()
+          {%- set fp2_on = z.items()
                | rejectattr('1', 'eq', 'main_room') | map(attribute='0')
                | select('is_state', 'on') | list | count > 0 -%}
-          {{ j_wifi and not fp2_on }}
+          {{ j_wifi and presence_works and not fp2_on }}
 
   - sensor:
       # ── MIQUEL CONFIDENCE ─────────────────────────────────────────────────

@@ -1,0 +1,111 @@
+# =============================================================================
+# AI Presence Fallback Package — no-presence speaker for spoken announcements
+# =============================================================================
+# When presence can't place you (no sensor sees anyone, or the presence
+# sensors are down), spoken announcements go to a "no-presence speaker"
+# instead of being dropped.
+#
+# Provides:
+#   binary_sensor.ai_presence_degraded — on when presence counts as DOWN:
+#     N or more of the presence sensors listed in entity_config.yaml
+#     `fp2_zones` (published on sensor.ai_zone_map by pyscript/state_bridge.py)
+#     are unavailable or unknown. Listed sensors that don't exist at all
+#     (placeholders, typos, deleted entities) are not counted: they show in
+#     `missing_zones`. N comes from
+#     input_number.ai_presence_fallback_threshold; 0, or a number larger than
+#     the sensors configured, means all of them. With no sensors configured it
+#     stays off. It is unavailable until sensor.ai_zone_map exists (boot).
+#     Attributes:
+#       configured          — presence sensors listed in fp2_zones
+#       unavailable_zones   — zones whose sensor exists but is unavailable/unknown
+#       missing_zones       — zones whose sensor doesn't exist (not counted)
+#       threshold           — the effective N, over the sensors that exist
+#       someone_home        — false only when sensor.occupancy_mode is 'away'
+#       available_speaker   — the house-wide speaker from
+#                             input_text.ai_no_presence_speaker (normalised to
+#                             media_player.*) when it is set and available,
+#                             else ''. Ignores who is home: blueprints apply
+#                             their own no_presence_mode.
+#       no_presence_speaker — available_speaker, but '' when nobody is home
+#                             (used by tts_queue.py)
+#
+# Helpers (defined in helpers_input_text.yaml / helpers_input_number.yaml):
+#   input_text.ai_no_presence_speaker            — house-wide speaker; empty = off
+#   input_number.ai_presence_fallback_threshold  — sensors-down threshold; 0 = all
+#
+# Consumers:
+#   pyscript/tts_queue.py           — target_mode "presence" (_resolve_speaker)
+#   notification_follow_me, email_follow_me, system_recovery_alert blueprints
+#                                   — per-instance inputs: `no_presence_speaker`
+#                                     (the house-wide one when empty),
+#                                     `no_presence_mode` (home / always / never)
+#                                     and `presence_down_threshold` (house /
+#                                     all / N of the instance's own sensors)
+#   notification_replay blueprint   — its `fallback_satellite`, then house-wide;
+#                                     same mode/threshold inputs (mode default
+#                                     "always": it runs on demand)
+#   packages/ai_identity.yaml       — WiFi-stale condition is not judged while
+#                                     presence is down
+#
+# Rule (every consumer): when a speaker is set (the instance's own first, else
+# the house-wide one) and allowed (someone home, unless a blueprint instance
+# says "also when nobody is home" or "never"), use it if presence is down
+# (skip the room scan) or if no sensor sees anyone. With no speaker, nothing
+# changes — the threshold included.
+#
+# Zones you won't reinstall: remove them from entity_config.yaml `fp2_zones`
+# and restart Home Assistant so sensor.ai_zone_map is republished. Only the
+# listed sensors count.
+# =============================================================================
+
+template:
+  - binary_sensor:
+      - name: "AI Presence Degraded"
+        unique_id: ai_presence_degraded
+        icon: mdi:motion-sensor-off
+        availability: >-
+          {{ state_attr('sensor.ai_zone_map', 'fp2_zones') is mapping }}
+        state: >-
+          {%- set z = state_attr('sensor.ai_zone_map', 'fp2_zones') or {} -%}
+          {%- set ents = expand(z.keys() | list) | map(attribute='entity_id') | list -%}
+          {%- set total = ents | count -%}
+          {%- set dead = ents | reject('has_value') | list | count -%}
+          {%- set n = states('input_number.ai_presence_fallback_threshold') | int(0) -%}
+          {%- set need = total if (n <= 0 or n > total) else n -%}
+          {{ total > 0 and dead >= need }}
+        attributes:
+          configured: >-
+            {{ (state_attr('sensor.ai_zone_map', 'fp2_zones') or {}) | count }}
+          unavailable_zones: >-
+            {%- set z = state_attr('sensor.ai_zone_map', 'fp2_zones') or {} -%}
+            {%- set ents = expand(z.keys() | list) | map(attribute='entity_id') | list -%}
+            {{ z.items() | selectattr('0', 'in', ents) | rejectattr('0', 'has_value')
+               | map(attribute='1') | list }}
+          missing_zones: >-
+            {%- set z = state_attr('sensor.ai_zone_map', 'fp2_zones') or {} -%}
+            {%- set ents = expand(z.keys() | list) | map(attribute='entity_id') | list -%}
+            {{ z.items() | rejectattr('0', 'in', ents) | map(attribute='1') | list }}
+          threshold: >-
+            {%- set z = state_attr('sensor.ai_zone_map', 'fp2_zones') or {} -%}
+            {%- set ents = expand(z.keys() | list) | map(attribute='entity_id') | list -%}
+            {%- set total = ents | count -%}
+            {%- set n = states('input_number.ai_presence_fallback_threshold') | int(0) -%}
+            {{ total if (n <= 0 or n > total) else n }}
+          someone_home: >-
+            {{ not is_state('sensor.occupancy_mode', 'away') }}
+          available_speaker: >-
+            {%- set raw = states('input_text.ai_no_presence_speaker') | trim -%}
+            {%- if raw in ['', 'unknown', 'unavailable'] -%}
+              {{ '' }}
+            {%- else -%}
+              {%- set spk = raw if '.' in raw else 'media_player.' ~ raw -%}
+              {{ spk if has_value(spk) else '' }}
+            {%- endif -%}
+          no_presence_speaker: >-
+            {%- set raw = states('input_text.ai_no_presence_speaker') | trim -%}
+            {%- if raw in ['', 'unknown', 'unavailable'] -%}
+              {{ '' }}
+            {%- else -%}
+              {%- set spk = raw if '.' in raw else 'media_player.' ~ raw -%}
+              {{ spk if (has_value(spk) and not is_state('sensor.occupancy_mode', 'away')) else '' }}
+            {%- endif -%}

@@ -51,3 +51,5 @@ custom_components/project_fronkensteen/bundle/
 
 # Household offsite-backup jobs (MEGA S4): this box only, not part of Project Fronkensteen
 pyscript/backup_offsite_*.py
+# duck_manager runtime snapshot (crash recovery), written live; never ship it
+pyscript/duck_snapshot.json

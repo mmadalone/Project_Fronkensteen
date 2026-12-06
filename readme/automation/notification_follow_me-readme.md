@@ -1,4 +1,4 @@
-# Notification Follow-Me (v3.20.1)
+# Notification Follow-Me (v3.22.0)
 
 ![header](https://raw.githubusercontent.com/mmadalone/Project_Fronkensteen/main/images/header/notification-follow-me-header.jpeg)
 
@@ -156,8 +156,13 @@ When a messaging notification arrives on your phone (WhatsApp, Signal, SMS, or a
 |---|---|---|
 | Presence sensors | _(empty)_ | Binary sensors in priority order (first occupied wins) |
 | Target satellites | _(empty)_ | Media players paired with sensors (same order) |
-| No-presence fallback | silent | What to do when no sensor is active (mobile_push or silent) |
+| No-presence speaker | _(empty)_ | Speaker (`media_player`) for announcements when presence can't place you. Empty = use the house-wide speaker `input_text.ai_no_presence_speaker` (if set) |
+| No-presence speaker: when to use it | home | `home` = only when someone is home; `always` = also when nobody is home; `never` = never use the no-presence speaker for this instance (the no-presence fallback below applies) |
+| Presence sensors down threshold | house | How many of this automation's own presence sensors must be down before presence counts as down: use the house-wide setting, all of them, or type a number. Invalid values fall back to the house-wide setting. Only matters when a no-presence speaker is available |
+| No-presence fallback | silent | What to do when no sensor is active and no no-presence speaker is available (mobile_push or silent) |
 | Mobile notify service | _(empty)_ | Notify service for mobile push fallback |
+
+**No-presence speaker precedence:** `no_presence_mode` decides when the speaker may be used: `home` = only when someone is home, `always` = also when nobody is home, `never` = not for this instance, so `fallback_mode` (push/silent) applies. When it may be used, this instance's `no_presence_speaker` is tried first, then the house-wide `input_text.ai_no_presence_speaker`, then the previous behaviour. It is used when presence is down (the room scan is skipped) or when no presence sensor sees anyone. "Down" is judged by `presence_down_threshold`: `house` (default) follows the house-wide `input_number.ai_presence_fallback_threshold`, which counts the house's sensor list; `all` means all of this automation's own presence sensors; a number N means N of them. Sensors that don't exist are not counted. Invalid values fall back to `house`. The threshold only matters when a no-presence speaker is available. With no speaker set, nothing changes. See `readme/packages/ai_presence_fallback-readme.md`. Applies to the main flow, the reminder loop and the watchdog.
 
 ### Section 3 -- Notification filtering
 
@@ -315,6 +320,8 @@ When a messaging notification arrives on your phone (WhatsApp, Signal, SMS, or a
 
 ## Changelog
 
+- **v3.22.0:** New `no_presence_mode` input (section 2): `home` (default, previous behaviour), `always` (also when nobody is home) or `never` (skip the no-presence speaker for this instance; `fallback_mode` applies). New `presence_down_threshold` input: `house` (default) follows the house-wide threshold, `all`, or a typed number of this automation's own presence sensors. Replaces the old known limit that an instance could not refuse the house-wide speaker
+- **v3.21.0:** New `no_presence_speaker` input (section 2) -- when presence is down or no sensor sees anyone and someone is home, announcements go to this speaker, else the house-wide `input_text.ai_no_presence_speaker`. Covers the main flow, reminder loop and watchdog. `fallback_mode` (push/silent) now applies only when no no-presence speaker is available. Bug fix: the reminder gate read an undefined `fallback_mode` variable, so reminders never took the mobile-push fallback; it now reads `fallback`
 - **v3.20.1:** Fix HA 2026.6+ regression that silently broke every announcement -- core attribute keys became an `EntityStateAttribute` StrEnum, so a rendered attributes dict stopped being a valid Python literal and HA quietly degraded it to a string inside `variables:` blocks (surfacing later as `'str object' has no attribute 'get'`). `_attrs`, `_r_attrs` and `_dismiss_lr` now round-trip through `| to_json | from_json`
 - **v3.20.0:** Eliminate duplicate announcements under `mode: parallel` -- trigger `to:` filter, context_id claim-check, post-debounce TOCTOU race guard, cooldown timestamp written before TTS
 - **v3.19.0:** Fix repeated announcements -- post_time dedup gate; HA startup trigger clears stale reminder state; all tts.speak calls migrated to tts_queue_speak

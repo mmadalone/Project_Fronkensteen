@@ -391,6 +391,16 @@ ai_default_speaker:
   max: 100
   icon: mdi:speaker
 
+# Speaker for spoken announcements when presence can't place you: no sensor
+# sees anyone, or presence is down (see input_number.ai_presence_fallback_threshold).
+# A media_player entity ID ("media_player." may be left off). Empty = off.
+# Blueprint instances can set their own; this is the default for the rest.
+# Used only while someone is home. Read via binary_sensor.ai_presence_degraded.
+ai_no_presence_speaker:
+  name: AI No-Presence Speaker
+  max: 100
+  icon: mdi:speaker-message
+
 # Zone scan priority (CSV). When multiple FP2 zones detect presence,
 # the first zone in this list wins. Edit to match your preferred areas.
 ai_tts_zone_priority:

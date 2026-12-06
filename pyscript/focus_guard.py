@@ -498,9 +498,14 @@ def _get_active_zones() -> list:
 
 
 def _is_in_workshop() -> bool:
+    # A zone removed from entity_config.yaml fp2_zones (sensor not reinstalled)
+    # means "not in the workshop", never an error.
+    workshop = _get_fp2_zones().get("workshop")
+    if not workshop:
+        return False
     try:
         return str(
-            state.get(_get_fp2_zones()["workshop"]) or "off"  # noqa: F821
+            state.get(workshop) or "off"  # noqa: F821
         ).lower() == "on"
     except NameError:
         return False
@@ -508,9 +513,13 @@ def _is_in_workshop() -> bool:
 
 def _is_sleeping() -> bool:
     """Heuristic: in bed zone + house in bedtime mode."""
+    # No bed sensor configured (zone removed from fp2_zones) = not sleeping.
+    bed = _get_fp2_zones().get("bed")
+    if not bed:
+        return False
     try:
         in_bed = str(
-            state.get(_get_fp2_zones()["bed"]) or "off"  # noqa: F821
+            state.get(bed) or "off"  # noqa: F821
         ).lower() == "on"
         bedtime_active = str(
             state.get("sensor.ai_bedtime_active") or "off"  # noqa: F821

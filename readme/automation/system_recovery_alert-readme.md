@@ -1,4 +1,4 @@
-# AI System Recovery Alert (v2.0.0)
+# AI System Recovery Alert (v2.2.0)
 
 Fires when the self-healing recovery engine exhausts its retry budget for a health category. Sends a persistent notification, optionally pushes to a mobile device, and optionally announces via TTS using the full voice stack (dispatcher, presence routing, follow-me bypass). One instance is usually sufficient, but multiple instances can be created with different category filters or notification targets.
 
@@ -92,6 +92,11 @@ Default alert prompt:
 |-------|---------|-------------|
 | `presence_sensors` | `[]` | Binary sensors indicating room occupancy. Order matters -- first occupied zone wins |
 | `target_satellites` | `[]` | Media players for announcement, paired with presence sensors (same index order) |
+| `no_presence_speaker` | `""` | Speaker (`media_player`) for the announcement when presence can't place anyone. Empty = use the house-wide speaker `input_text.ai_no_presence_speaker` (if set) |
+| `no_presence_mode` | `home` | When to use the no-presence speaker: `home` = only when someone is home, `always` = also when nobody is home, `never` = never speak the alert without presence (the persistent notification and mobile push still go out) |
+| `presence_down_threshold` | `house` | How many of this automation's own presence sensors must be down before presence counts as down: `house` = follow the house-wide helper, `all` = all of them, or type a number. Sensors that don't exist are not counted. Invalid values fall back to `house`. Only matters when a no-presence speaker is available |
+
+**No-presence speaker precedence:** `no_presence_mode` decides when the speaker may be used: `home` = only when someone is home, `always` = also when nobody is home, `never` = don't speak the alert (the persistent notification and mobile push still go out). When it may be used, this instance's `no_presence_speaker` is tried first, then the house-wide `input_text.ai_no_presence_speaker`, then no spoken alert. It is used when presence is down (the room scan is skipped) or when no presence sensor sees anyone. "Down" is judged by `presence_down_threshold`: `house` (default) follows the house-wide `input_number.ai_presence_fallback_threshold`, which counts the house's sensor list; `all` means all of this automation's own presence sensors; a number N means N of them. Invalid values fall back to `house`. The threshold only matters when a no-presence speaker is available. With no speaker set, nothing changes. See `readme/packages/ai_presence_fallback-readme.md`.
 
 </details>
 
@@ -137,7 +142,7 @@ Default alert prompt:
 - **Mode:** `queued` / `max: 5` -- multiple recovery failures can fire in quick succession
 - **Trigger:** `ai_recovery_exhausted` event with `category`, `attempts`, and `grade` in event data
 - **Category filter:** Comma-separated, trimmed. Empty string = all categories pass
-- **Presence resolution:** Iterates presence sensors in order; first `on` sensor's paired satellite is selected. If no sensor is active, TTS is skipped
+- **Presence resolution:** Iterates presence sensors in order; first `on` sensor's paired satellite is selected. If no sensor is active (or presence is down), the no-presence speaker is used when someone is home; with none available, TTS is skipped
 - **Dispatcher resolution:** When enabled and `ai_dispatcher_enabled` is ON, calls `pyscript.agent_dispatch` with intent `"system recovery alert"`. Falls back to the configured Voice Assistant when dispatcher is off or resolution fails
 - **LLM announcement:** `conversation.process` generates in-character alert text. Falls back to a static message if LLM returns empty
 - **TTS metadata:** Includes `agent_name`, `message`, `topic: "system_alert"`, and `source: "system_recovery_alert"` for downstream processing
@@ -145,6 +150,8 @@ Default alert prompt:
 
 ## Changelog
 
+- **v2.2.0:** New `no_presence_mode` input (section 2): `home` (default, previous behaviour), `always` or `never` (don't speak the alert). New `presence_down_threshold` input: `house` (default), `all`, or a typed number of this automation's own presence sensors. Replaces the old known limit that an instance could not refuse the house-wide speaker.
+- **v2.1.0:** New `no_presence_speaker` input (section 2) -- when presence is down or no sensor sees anyone and someone is home, the alert is spoken on this speaker, else the house-wide `input_text.ai_no_presence_speaker`. With no speaker the alert is not spoken (persistent notification and mobile push still go out).
 - **v2.0.0:** Full voice stack for TTS -- dispatcher toggle, agent selector, presence routing, follow-me bypass, speaker/volume options, LLM prompt for announcement text
 - **v1.0.0:** Initial release (persistent notification + mobile push only)
 

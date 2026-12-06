@@ -60,7 +60,7 @@ How the pieces fit together.
 │  /config/pyscript/model_pricing.json — OpenRouter pricing cache         │
 │  /config/pyscript/entity_config.yaml — hardware entity mapping          │
 │  /config/pyscript/tts_speaker_config.json — zone-to-speaker map        │
-│  helpers_input_*.yaml — user configuration (251 helpers)                │
+│  helpers_input_*.yaml — user configuration (253 helpers)                │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -217,7 +217,7 @@ User (UI/dashboard)     Helper entity              Pyscript / Blueprint
 sets value          →   input_boolean.ai_foo   ←   reads via state.get()
 ```
 
-Helpers are the user's configuration API. 458 helpers across 3 tiers (252 Essential, 80 Per-User, 126 Dev Tuning). Pyscript modules and blueprints read them; users and the dashboard write them. System-managed helpers (timestamps, flags) are written by code.
+Helpers are the user's configuration API. 460 helpers across 3 tiers (254 Essential, 80 Per-User, 126 Dev Tuning). Pyscript modules and blueprints read them; users and the dashboard write them. System-managed helpers (timestamps, flags) are written by code.
 
 ---
 
@@ -389,7 +389,7 @@ L1 is injected into every agent system prompt via the `ai_context_hot.yaml` pack
 │   ├── model_pricing.json            LLM pricing cache (auto-generated)
 │   └── budget_state.json             Budget persistence (auto-generated)
 ├── packages/
-│   └── ai_*.yaml                     46 packages (glue layer)
+│   └── ai_*.yaml                     47 packages (glue layer)
 ├── automation/*.yaml                  80 automation blueprints (features)
 ├── script/*.yaml                      36 script blueprints (features)
 ├── helpers_input_*.yaml              6 helper definition files (251 entities)

@@ -119,8 +119,13 @@ When a new email arrives via the IMAP integration, this blueprint determines whi
 |-------|---------|-------------|
 | `presence_sensors` | `[]` | Binary sensors for room presence (priority order) |
 | `target_satellites` | `[]` | Paired media players (same order as sensors) |
-| `fallback_mode` | `silent` | No-presence fallback: `mobile_push` or `silent` |
+| `no_presence_speaker` | `""` | Speaker (`media_player`) for announcements when presence can't place you. Empty = use the house-wide speaker `input_text.ai_no_presence_speaker` (if set) |
+| `no_presence_mode` | `home` | When to use the no-presence speaker: `home` = only when someone is home, `always` = also when nobody is home, `never` = never use it for this instance |
+| `presence_down_threshold` | `house` | How many of this automation's own presence sensors must be down before presence counts as down: `house` = follow the house-wide helper, `all` = all of them, or type a number. Sensors that don't exist are not counted. Invalid values fall back to `house`. Only matters when a no-presence speaker is available |
+| `fallback_mode` | `silent` | No-presence fallback: `mobile_push` or `silent` (used when no no-presence speaker is available) |
 | `mobile_notify_service` | `""` | Notify service for mobile push fallback |
+
+**No-presence speaker precedence:** `no_presence_mode` decides when the speaker may be used: `home` = only when someone is home, `always` = also when nobody is home, `never` = not for this instance, so `fallback_mode` applies. When it may be used, this instance's `no_presence_speaker` is tried first, then the house-wide `input_text.ai_no_presence_speaker`, then the previous behaviour. It is used when presence is down (the room scan is skipped) or when no presence sensor sees anyone. "Down" is judged by `presence_down_threshold`: `house` (default) follows the house-wide `input_number.ai_presence_fallback_threshold`, which counts the house's sensor list; `all` means all of this automation's own presence sensors; a number N means N of them. Invalid values fall back to `house`. The threshold only matters when a no-presence speaker is available. With no speaker set, nothing changes. Applies to the main flow and the reminder loop. See `readme/packages/ai_presence_fallback-readme.md`.
 
 </details>
 
@@ -271,6 +276,8 @@ When a new email arrives via the IMAP integration, this blueprint determines whi
 
 ## Changelog
 
+- **v1.6.0:** New `no_presence_mode` input (section 2): `home` (default, previous behaviour), `always` or `never` (skip the no-presence speaker for this instance; `fallback_mode` applies). New `presence_down_threshold` input: `house` (default), `all`, or a typed number of this automation's own presence sensors. Replaces the old known limit that an instance could not refuse the house-wide speaker.
+- **v1.5.0:** New `no_presence_speaker` input (section 2) -- when presence is down or no sensor sees anyone and someone is home, the email is announced on this speaker, else the house-wide `input_text.ai_no_presence_speaker`. Main flow and reminder loop. `fallback_mode` now applies only when no no-presence speaker is available.
 - **v1.4.1:** 3-layer email sanitization (URL/MIME/base64 stripping, content policy prompt injection, TTS catch-all).
 - **v1.4.0:** Verbosity control, UID dedup, LLM multi-email context, agent self-awareness v2, reminder escalation.
 - **v1.3.0:** Agent self-awareness, playback poll race fix, LLM-powered reminders.

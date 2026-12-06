@@ -196,6 +196,18 @@ ai_morning_prep_buffer:
 # ai_tts_cache_hits_today removed — migrated to sensor (state.set, Session 6)
 # ai_tts_calls_today removed — migrated to sensor (state.set, Session 6)
 
+# Presence counts as down when this many of the configured presence sensors
+# (entity_config.yaml fp2_zones) are unavailable. 0 = all of them. While it is
+# down, spoken announcements skip the room scan and use the no-presence speaker
+# (input_text.ai_no_presence_speaker or a blueprint instance's own).
+ai_presence_fallback_threshold:
+  name: "AI Presence - Sensors Down Threshold (0 = all)"
+  min: 0
+  max: 20
+  step: 1
+  mode: box
+  icon: mdi:motion-sensor-off
+
 # ── Ducking Controls (Dashboard V2.1) ──────────────────────────────────
 ai_duck_idle_delay:
   name: "Duck Idle Delay"

@@ -117,6 +117,7 @@ PACKAGE_FILES = {
     "ai_identity.yaml": "core",
     "ai_per_user_helpers.yaml": "core",
     "ai_phone_call_detection.yaml": "core",
+    "ai_presence_fallback.yaml": "core",
     "ai_self_awareness.yaml": "core",
     "ai_promoter_health.yaml": "core",
     "ai_system_health.yaml": "core",

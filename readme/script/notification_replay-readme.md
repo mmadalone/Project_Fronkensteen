@@ -138,7 +138,11 @@ Start
 |-------|---------|-------------|
 | `presence_sensors` | `[]` | Binary sensors indicating room occupancy (priority order) |
 | `target_satellites` | `[]` | Media players paired with presence sensors (same order) |
-| `fallback_satellite` | `""` | Satellite to use when no presence is detected |
+| `fallback_satellite` | `""` | Satellite to use when no presence is detected. This is the per-instance no-presence speaker |
+| `no_presence_mode` | `always` | When to use the no-presence speaker: `home` = only when someone is home, `always` = also when nobody is home, `never` = no fallback speaker, the script stops |
+| `presence_down_threshold` | `all` | How many of this script's own presence sensors must be down before presence counts as down: `all` = all of them (default, which keeps replay's earlier behaviour), `house` = follow the house-wide helper, or type a number. Sensors that don't exist are not counted. Invalid values fall back to `house`. Only matters when a no-presence speaker is available |
+
+**No-presence speaker precedence:** `no_presence_mode` decides when a no-presence speaker may be used: `always` (default, because the script runs on demand) = also when nobody is home, `home` = only when someone is home, `never` = no fallback speaker; the script stops when presence can't place anyone. When it may be used, `fallback_satellite` is tried first, then the house-wide `input_text.ai_no_presence_speaker` if `fallback_satellite` is empty or unavailable. It is used when presence is down (the room scan is skipped). "Down" is judged by `presence_down_threshold`: `house` (default) follows the house-wide `input_number.ai_presence_fallback_threshold`, which counts the house's sensor list; `all` means all of this script's own presence sensors; a number N means N of them. Invalid values fall back to `house`. The threshold only matters when a no-presence speaker is available. The house-wide speaker can now also play when the house reads away; `fallback_satellite` already did. See `readme/packages/ai_presence_fallback-readme.md`.
 
 </details>
 
@@ -192,6 +196,8 @@ Start
 
 ## Changelog
 
+- **v2.2.0** -- New `no_presence_mode` input (section 2; default `always`): `home`, `always` or `never` (no fallback speaker; the script stops). New `presence_down_threshold` input: `all` (default, the earlier behaviour), `house`, or a typed number of this script's own presence sensors. The house-wide speaker can now also play when the house reads away (`fallback_satellite` already did). Replaces the old known limit that an instance could not refuse the house-wide speaker.
+- **v2.1.0** -- No new input. When presence is down the room scan is skipped and `fallback_satellite` is used; if it is empty or unavailable, the house-wide `input_text.ai_no_presence_speaker` is used (while someone is home).
 - **v2.0.1** -- Fix HA 2026.6+ regression that silently broke replay: core attribute keys became an `EntityStateAttribute` StrEnum, so a rendered attributes dict stopped being a valid Python literal and HA quietly degraded it to a string inside `variables:` blocks (surfacing later as `'str object' has no attribute 'get'`). `_attrs` now round-trips through `| to_json | from_json`.
 - **v2.0.0** -- TTS queue migration: replaced raw `tts.speak` + manual volume/ducking (~175 lines) with single `pyscript.tts_queue_speak` call. Section 4 duck inputs deprecated as no-ops.
 - **v1.2.0** -- Duck guard integration + follow-me bypass refcount

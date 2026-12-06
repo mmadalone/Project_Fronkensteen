@@ -216,6 +216,8 @@ Queues TTS messages, manages speaker selection, handles playback timing.
 | `input_boolean.ai_tts_strip_stage_directions` | boolean | E | Strip `*stage directions*` from TTS text before speaking. | ON |
 | `input_boolean.ai_assist_tts_reroute_enabled` | boolean | E | Kill switch of the Assist TTS Reroute blueprint (the default of its Kill switch input). OFF by default (each rerouted turn costs 2 LLM calls + 1 TTS call). | **OFF** |
 | `input_text.ai_default_speaker` | text | E [config] | Entity ID of default speaker when zone detection fails. | — |
+| `input_text.ai_no_presence_speaker` | text | E [config] | House-wide no-presence speaker. When someone is home but presence can't place them (all or enough presence sensors down, or no sensor sees anyone), spoken announcements go here. `media_player.` may be omitted. Empty = off. A blueprint instance's own speaker input wins over it. | — |
+| `input_number.ai_presence_fallback_threshold` | number | E [config] | How many of the presence sensors listed in `entity_config.yaml` `fp2_zones` must be unavailable before `binary_sensor.ai_presence_degraded` turns on (0-20, step 1). 0, or more than are configured = all of them. | — |
 | `input_text.ai_default_tts_voice` | text | E [config] | Default TTS voice identifier. | — |
 | `input_text.ai_tts_zone_priority` | text | E [config] | CSV of zone names in priority order. When multiple zones detect presence, first zone wins. | — |
 | `input_text.ai_tts_restore_satellites` | text | E [config] | CSV of satellite entity IDs to monitor during dynamic volume restore. | — |

@@ -28,7 +28,9 @@ Routes all TTS speech and media playback through a priority queue with presence-
 ## Key Functions
 
 ### Speaker Routing
-- `_resolve_speaker(target_mode, target)` -- Resolve speaker based on mode: presence (scan FP2 zones by priority), explicit, broadcast, source_room.
+- `_resolve_speaker(target_mode, target)` -- Resolve speaker based on mode: presence (scan FP2 zones by priority), explicit, broadcast, source_room. See "Presence routing and the no-presence speaker" in Notes.
+- `_zone_presence_entities()` -- Zone name to presence sensor map, read from `sensor.ai_zone_map` (published from `entity_config.yaml` `fp2_zones`) on every call. Falls back to the legacy `binary_sensor.fp2_presence_sensor_<zone>` names only while the map is not yet published (boot).
+- `_presence_fallback()` -- Returns the house-wide no-presence speaker and whether presence is down, from `binary_sensor.ai_presence_degraded`.
 - `_get_default_speaker()` -- Fallback speaker from helper or hardcoded default.
 - `_rebuild_speaker_config()` -- Auto-discover speakers from entity registry area assignments + merge with config file.
 - `_discover_speakers_from_registry_sync(registry_file)` -- Read entity registry, extract area-assigned media_players. `@pyscript_executor`.
@@ -70,13 +72,15 @@ Routes all TTS speech and media playback through a priority queue with presence-
 - `input_boolean.ai_tts_test_mode` -- TTS test mode (state trigger: swap ElevenLabs pipelines to HA Cloud)
 - `input_boolean.ai_budget_fallback_active` -- Budget fallback flag (swap ElevenLabs to HA Cloud)
 - `input_text.ai_default_speaker` -- Default speaker entity
+- `input_text.ai_no_presence_speaker` -- House-wide no-presence speaker (empty = off)
+- `binary_sensor.ai_presence_degraded` -- On when presence counts as down (see `packages/ai_presence_fallback.yaml`)
 - `input_number.ai_tts_max_timeout` -- Playback timeout (default 30s)
 - `input_number.ai_tts_chars_today` -- Output: daily TTS character counter
 - `input_number.ai_llm_calls_today`, `ai_llm_tokens_today`, `ai_tts_calls_today`, `ai_stt_calls_today` -- Budget counters
 - `input_number.ai_tts_cache_static_max_days`, `ai_tts_cache_max_size_mb`, `ai_tts_cache_protect_hours` -- Cache eviction settings
 - `input_number.ai_elevenlabs_credit_floor` -- ElevenLabs credit floor for fallback
 - `sensor.elevenlabs_credits_remaining` -- Current ElevenLabs credits
-- 8 FP2 binary sensors -- Zone presence for speaker routing
+- Presence sensors -- one per zone, mapped in `entity_config.yaml` `fp2_zones` and read through `sensor.ai_zone_map`
 - `input_boolean.ai_fp2_zone_*_enabled` -- Per-zone toggles
 
 ## Package Pairing
@@ -102,3 +106,5 @@ Pairs with `packages/ai_tts_queue.yaml` (kill switch, default speaker, playback 
 - **Budget persistence**: Counters saved to L2 every 30 minutes and at midnight. Restored from L2 on startup with 3-attempt exponential backoff.
 - **Deferred queue**: Items queued during phone calls are deferred and flushed back when the call ends.
 - **When an announcement counts as finished**: announce-native items normally wait a text-length estimate (`max(2, chars / 11) + generation buffer`), extended while the speaker still reports playing. That estimate overshoots by 4–8 s on short lines, and everything that waits for the queue to go idle (handoff greetings, farewells, notifications) waited with it. **ESPHome media players** (found at startup by registry platform, no hardcoded IDs) report `playing → idle` at the real end of an announcement, so for them the item ends on that edge: about 0.3 s after the audio stops. That applies only when the start of playback was seen and the speaker was not already playing something before (music underneath never leaves `playing`). Sonos and other announce-capable players keep the estimate, because their state during announcements is not reliable. The worst case is unchanged (estimate + playback timeout).
+- **Presence routing and the no-presence speaker**: with `target_mode: presence`, the zone scan looks at the sensors mapped in `entity_config.yaml` `fp2_zones` (zones without a configured sensor are skipped). When someone is home and a house-wide speaker is set in `input_text.ai_no_presence_speaker`, the scan is skipped entirely if `binary_sensor.ai_presence_degraded` is on, and the house-wide speaker is also used when the scan finds nobody. With no house-wide speaker set, or nobody home, nothing changes. The speaker is chosen in this order: zone speaker (scan) -> house-wide no-presence speaker -> `input_text.ai_default_speaker` -> first known speaker. Package and threshold: `readme/packages/ai_presence_fallback-readme.md`.
+- **Changelog**: the zone-to-sensor mapping used to be built as `binary_sensor.fp2_presence_sensor_<zone>`; it now comes from `fp2_zones`, and the internal `fp2_zone_entities` cache key was removed. Added the no-presence speaker fall-through.

@@ -1,5 +1,5 @@
 # =============================================================================
-# Notification Replay (v2.0.1)
+# Notification Replay (v2.2.0)
 # =============================================================================
 # On-demand replay of the last notification through the Follow-Me pipeline.
 # Reads the current state of the notification sensor, resolves presence,
@@ -10,7 +10,7 @@
 # =============================================================================
 
 blueprint:
-  name: "Notification Replay (v2.0.1)"
+  name: "Notification Replay (v2.2.0)"
   author: madalone
   description: >
     # Notification Replay
@@ -24,6 +24,20 @@ blueprint:
     message with full sender alias support.
 
     Call it from a dashboard button, a voice intent, or any automation.
+
+    ### v2.2.0
+    - **Per-instance overrides** — `no_presence_mode` (default "Also when
+      nobody is home", which keeps the previous behaviour: replay is on
+      demand) and `presence_down_threshold` (default "all" of this
+      script's own presence sensors, also previous behaviour; or the
+      house-wide setting, or a number).
+
+    ### v2.1.0
+    - **No-presence speaker** — when the house's presence sensors are down
+      (`binary_sensor.ai_presence_degraded`), the room scan is skipped and the
+      fallback satellite is used. With no fallback satellite set (or it is
+      unavailable), the house-wide AI No-Presence Speaker is used, while
+      someone is home. With neither set, nothing changes.
 
     ### v2.0.1
     - Fix HA 2026.6+ regression that broke replay entirely — core attribute
@@ -250,13 +264,56 @@ blueprint:
         fallback_satellite:
           name: Fallback satellite (no presence detected)
           description: >-
-            Optional. Satellite to use when no presence sensor is active.
-            If empty and no presence is detected, the script logs a
-            warning and exits without TTS.
+            Optional. Satellite to use when no presence sensor is active,
+            or when the house's presence sensors are down (see the AI
+            Sensors Down Threshold helper). If empty, the house-wide AI
+            No-Presence Speaker is used (the next setting says when). If neither
+            is set and no presence is detected, the script logs a warning
+            and exits without TTS.
           default: ""
           selector:
             entity:
               domain: media_player
+
+        no_presence_mode:
+          name: No-presence speaker — when to use it
+          description: >-
+            "Only when someone is home" follows the house rule. "Also when
+            nobody is home" uses the no-presence speaker even when the house
+            reads away. "Never" skips the no-presence speaker for this
+            script: with no presence, it stops without speaking.
+          default: always
+          selector:
+            select:
+              options:
+                - label: "Only when someone is home"
+                  value: home
+                - label: "Also when nobody is home"
+                  value: always
+                - label: "Never (no fallback speaker; the script stops)"
+                  value: never
+
+        presence_down_threshold:
+          name: Presence sensors down threshold
+          description: >-
+            When this many of THIS automation's presence sensors are
+            unavailable, presence counts as down: the room scan is skipped
+            and the no-presence speaker is used. "Use the house-wide
+            setting" follows the AI Presence Sensors Down Threshold helper,
+            which counts the house's sensor list. Default here: "All" of
+            this script's own sensors, which keeps replay's earlier
+            behaviour. Or type a
+            number. Sensors that don't exist at all are not counted. Only
+            matters when a no-presence speaker is available.
+          default: all
+          selector:
+            select:
+              custom_value: true
+              options:
+                - label: "Use the house-wide setting"
+                  value: house
+                - label: "All of this automation's presence sensors"
+                  value: all
 
     # =========================================================================
     # ③ TTS CONFIGURATION
@@ -447,6 +504,15 @@ variables:
   presence_list: !input presence_sensors
   satellite_list: !input target_satellites
   fallback_sat: !input fallback_satellite
+  _np_mode: !input no_presence_mode
+  _np_threshold_raw: !input presence_down_threshold
+  _np_threshold: >-
+    {%- set r = _np_threshold_raw | default('house', true) | string | trim | lower -%}
+    {%- if r in ['', 'house'] -%}house
+    {%- elif r == 'all' -%}0
+    {%- elif r | int(-1) >= 0 -%}{{ r | int(0) }}
+    {%- else -%}house
+    {%- endif -%}
   tts_announce: !input tts_announce
   tts_output_vol: !input tts_output_volume
   notification_prompt: !input notification_prompt
@@ -661,13 +727,40 @@ sequence:
   # ---------------------------------------------------------------------------
   - alias: "5 · Resolve presence to target satellite"
     variables:
+      # No-presence speaker: this instance's fallback satellite (on demand, so
+      # used whether or not the house reads "away", as before), else the
+      # house-wide one (ai_presence_fallback package; '' when nobody is home).
+      # When presence is down and a speaker exists, the zone scan is skipped.
+      _np_speaker: >-
+        {%- set home = state_attr('binary_sensor.ai_presence_degraded', 'someone_home') != false -%}
+        {%- set inst = fallback_sat | default('', true) | string -%}
+        {%- set house = state_attr('binary_sensor.ai_presence_degraded', 'available_speaker') | default('', true) -%}
+        {%- if _np_mode == 'never' or (_np_mode == 'home' and not home) -%}{{ '' }}
+        {%- elif inst != '' and has_value(inst) -%}{{ inst }}
+        {%- elif house != '' -%}{{ house }}
+        {%- else -%}{{ inst }}
+        {%- endif -%}
+      _presence_down: >-
+        {%- if _np_speaker | length == 0 -%}{{ false }}
+        {%- elif _np_threshold == 'house' -%}{{ is_state('binary_sensor.ai_presence_degraded', 'on') }}
+        {%- else -%}
+          {%- set own = expand(presence_list) | map(attribute='entity_id') | list -%}
+          {%- set total = own | count -%}
+          {%- set dead = own | reject('has_value') | list | count -%}
+          {%- set n = _np_threshold | int(0) -%}
+          {%- set need = total if (n <= 0 or n > total) else n -%}
+          {{ total > 0 and dead >= need }}
+        {%- endif -%}
+
       active_index: >-
         {% set ns = namespace(idx=-1) %}
+        {% if not (_presence_down | bool(false)) %}
         {% for s in presence_list %}
           {% if states(s) | default('off') == 'on' and ns.idx == -1 %}
             {% set ns.idx = loop.index0 %}
           {% endif %}
         {% endfor %}
+        {% endif %}
         {{ ns.idx }}
 
       target_satellite: >-
@@ -675,7 +768,7 @@ sequence:
         {% if idx >= 0 and idx < (satellite_list | length) %}
           {{ satellite_list[idx] }}
         {% else %}
-          {{ fallback_sat | default('') | string }}
+          {{ _np_speaker }}
         {% endif %}
 
       has_satellite: "{{ (target_satellite | default('') | string | length) > 0 }}"

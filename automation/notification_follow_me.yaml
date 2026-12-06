@@ -1,5 +1,5 @@
 # =============================================================================
-# Notification Follow-Me (v3.20.1)
+# Notification Follow-Me (v3.22.0)
 # =============================================================================
 # When a messaging notification arrives on the phone, determines the user's
 # room via FP2 presence sensors, routes to the nearest voice satellite, and
@@ -11,7 +11,7 @@
 # =============================================================================
 
 blueprint:
-  name: "Notification Follow-Me (v3.20.1)"
+  name: "Notification Follow-Me (v3.22.0)"
   author: madalone
   description: >
     ![Image](https://raw.githubusercontent.com/mmadalone/Project_Fronkensteen/main/images/header/notification-follow-me-header.jpeg)
@@ -29,6 +29,19 @@ blueprint:
     phone" fallback.
 
     ### Recent changes
+    - **v3.22.0:** Per-instance overrides for the no-presence speaker —
+      `no_presence_mode` (only when someone is home / also when nobody
+      is home / never) and `presence_down_threshold` (the house-wide
+      setting, all, or a number of this automation's own presence
+      sensors). The defaults keep the previous behaviour
+    - **v3.21.0:** No-presence speaker — new `no_presence_speaker` input (②).
+      When no presence sensor sees you, or the house's presence sensors are
+      down (`binary_sensor.ai_presence_degraded`), announcements go to this
+      speaker; empty = the house-wide AI No-Presence Speaker. Only while
+      someone is home; with no speaker set, nothing changes. Applies to the
+      main flow, the reminder loop and the watchdog. Also fixes the reminder
+      gate, which read the undefined `fallback_mode` and so never took the
+      mobile-push fallback
     - **v3.20.1:** Fix HA 2026.6+ regression that broke every announcement —
       core attribute keys (`icon`, `friendly_name`, …) became an
       `EntityStateAttribute` StrEnum, so a rendered attributes dict is no
@@ -230,12 +243,66 @@ blueprint:
               domain: media_player
               multiple: true
 
+        no_presence_speaker:
+          name: No-presence speaker
+          description: >-
+            Speaker for announcements when no presence sensor sees you, or
+            when the house's presence sensors are down (see the AI
+            No-Presence Speaker and Sensors Down Threshold helpers). Empty =
+            use the house-wide AI No-Presence Speaker. The next setting
+            says when it's used. With neither set, the no-presence fallback
+            below applies.
+          default: ""
+          selector:
+            entity:
+              filter:
+                - domain: media_player
+
+        no_presence_mode:
+          name: No-presence speaker — when to use it
+          description: >-
+            "Only when someone is home" follows the house rule. "Also when
+            nobody is home" uses the no-presence speaker even when the house
+            reads away. "Never" skips the no-presence speaker for this
+            automation, so the no-presence fallback below applies.
+          default: home
+          selector:
+            select:
+              options:
+                - label: "Only when someone is home"
+                  value: home
+                - label: "Also when nobody is home"
+                  value: always
+                - label: "Never (use the no-presence fallback below)"
+                  value: never
+
+        presence_down_threshold:
+          name: Presence sensors down threshold
+          description: >-
+            When this many of THIS automation's presence sensors are
+            unavailable, presence counts as down: the room scan is skipped
+            and the no-presence speaker is used. "Use the house-wide
+            setting" follows the AI Presence Sensors Down Threshold helper,
+            which counts the house's sensor list. Pick "All", or type a
+            number. Sensors that don't exist at all are not counted. Only
+            matters when a no-presence speaker is available.
+          default: house
+          selector:
+            select:
+              custom_value: true
+              options:
+                - label: "Use the house-wide setting"
+                  value: house
+                - label: "All of this automation's presence sensors"
+                  value: all
+
         fallback_mode:
           name: No-presence fallback
           description: >-
             What to do when no presence sensor is active (user not
-            detected in any mapped zone). "mobile_push" sends a push
-            notification. "silent" drops the announcement.
+            detected in any mapped zone) and no no-presence speaker is
+            available (or its mode is Never). "mobile_push" sends a push notification. "silent"
+            drops the announcement.
           default: silent
           selector:
             select:
@@ -1585,6 +1652,16 @@ variables:
   presence_list: !input presence_sensors
   satellite_list: !input target_satellites
   fallback: !input fallback_mode
+  _np_instance: !input no_presence_speaker
+  _np_mode: !input no_presence_mode
+  _np_threshold_raw: !input presence_down_threshold
+  _np_threshold: >-
+    {%- set r = _np_threshold_raw | default('house', true) | string | trim | lower -%}
+    {%- if r in ['', 'house'] -%}house
+    {%- elif r == 'all' -%}0
+    {%- elif r | int(-1) >= 0 -%}{{ r | int(0) }}
+    {%- else -%}house
+    {%- endif -%}
   mobile_service: !input mobile_notify_service
   blocked_contacts_list: !input blocked_contacts
   self_names_list: !input self_names
@@ -1836,19 +1913,41 @@ actions:
             value_template: "{{ _wd_stale | bool(false) }}"
           - alias: "Set wd active index, wd satellite, wd has satellite"
             variables:
+              # No-presence speaker: this instance's own, else the house-wide
+              # one (ai_presence_fallback package); '' when nobody is home.
+              _wd_np_speaker: >-
+                {%- set home = state_attr('binary_sensor.ai_presence_degraded', 'someone_home') != false -%}
+                {%- set inst = _np_instance | default('', true) | string -%}
+                {%- if _np_mode == 'never' or (_np_mode == 'home' and not home) -%}{{ '' }}
+                {%- elif inst != '' and has_value(inst) -%}{{ inst }}
+                {%- else -%}{{ state_attr('binary_sensor.ai_presence_degraded', 'available_speaker') | default('', true) }}
+                {%- endif -%}
+              _wd_presence_down: >-
+                {%- if _wd_np_speaker | length == 0 -%}{{ false }}
+                {%- elif _np_threshold == 'house' -%}{{ is_state('binary_sensor.ai_presence_degraded', 'on') }}
+                {%- else -%}
+                  {%- set own = expand(presence_list) | map(attribute='entity_id') | list -%}
+                  {%- set total = own | count -%}
+                  {%- set dead = own | reject('has_value') | list | count -%}
+                  {%- set n = _np_threshold | int(0) -%}
+                  {%- set need = total if (n <= 0 or n > total) else n -%}
+                  {{ total > 0 and dead >= need }}
+                {%- endif -%}
               _wd_active_index: >-
                 {% set ns = namespace(idx=-1) %}
+                {% if not (_wd_presence_down | bool(false)) %}
                 {% for s in presence_list %}
                   {% if ns.idx == -1 and is_state(s, 'on') %}
                     {% set ns.idx = loop.index0 %}
                   {% endif %}
                 {% endfor %}
+                {% endif %}
                 {{ ns.idx }}
               _wd_satellite: >-
                 {% set idx = _wd_active_index | int(-1) %}
                 {% if idx >= 0 and idx < (satellite_list | length) %}
                   {{ satellite_list[idx] }}
-                {% else %}{{ '' }}{% endif %}
+                {% else %}{{ _wd_np_speaker }}{% endif %}
               _wd_has_satellite: >-
                 {{ _wd_satellite | default('') | length > 0 }}
           - condition: template
@@ -2525,13 +2624,37 @@ actions:
   # ---------------------------------------------------------------------------
   - alias: "4 · Resolve presence to target satellite"
     variables:
+      # No-presence speaker: this instance's own, else the house-wide one
+      # (ai_presence_fallback package); '' when nobody is home. When presence
+      # is down and a speaker exists, the zone scan is skipped.
+      _np_speaker: >-
+        {%- set home = state_attr('binary_sensor.ai_presence_degraded', 'someone_home') != false -%}
+        {%- set inst = _np_instance | default('', true) | string -%}
+        {%- if _np_mode == 'never' or (_np_mode == 'home' and not home) -%}{{ '' }}
+        {%- elif inst != '' and has_value(inst) -%}{{ inst }}
+        {%- else -%}{{ state_attr('binary_sensor.ai_presence_degraded', 'available_speaker') | default('', true) }}
+        {%- endif -%}
+      _presence_down: >-
+        {%- if _np_speaker | length == 0 -%}{{ false }}
+        {%- elif _np_threshold == 'house' -%}{{ is_state('binary_sensor.ai_presence_degraded', 'on') }}
+        {%- else -%}
+          {%- set own = expand(presence_list) | map(attribute='entity_id') | list -%}
+          {%- set total = own | count -%}
+          {%- set dead = own | reject('has_value') | list | count -%}
+          {%- set n = _np_threshold | int(0) -%}
+          {%- set need = total if (n <= 0 or n > total) else n -%}
+          {{ total > 0 and dead >= need }}
+        {%- endif -%}
+
       active_index: >-
         {% set ns = namespace(idx=-1) %}
+        {% if not (_presence_down | bool(false)) %}
         {% for s in presence_list %}
           {% if states(s) | default('off') == 'on' and ns.idx == -1 %}
             {% set ns.idx = loop.index0 %}
           {% endif %}
         {% endfor %}
+        {% endif %}
         {{ ns.idx }}
 
       target_satellite: >-
@@ -2539,7 +2662,7 @@ actions:
         {% if idx >= 0 and idx < (satellite_list | length) %}
           {{ satellite_list[idx] }}
         {% else %}
-          {{ '' }}
+          {{ _np_speaker }}
         {% endif %}
 
       has_satellite: "{{ (target_satellite | default('') | string | length) > 0 }}"
@@ -4190,19 +4313,41 @@ actions:
             # ---------------------------------------------------------------
             - alias: "Set r active index, r satellite, r has satellite"
               variables:
+                # No-presence speaker: this instance's own, else the
+                # house-wide one; '' when nobody is home. Re-read every tick.
+                _r_np_speaker: >-
+                  {%- set home = state_attr('binary_sensor.ai_presence_degraded', 'someone_home') != false -%}
+                  {%- set inst = _np_instance | default('', true) | string -%}
+                  {%- if _np_mode == 'never' or (_np_mode == 'home' and not home) -%}{{ '' }}
+                  {%- elif inst != '' and has_value(inst) -%}{{ inst }}
+                  {%- else -%}{{ state_attr('binary_sensor.ai_presence_degraded', 'available_speaker') | default('', true) }}
+                  {%- endif -%}
+                _r_presence_down: >-
+                  {%- if _r_np_speaker | length == 0 -%}{{ false }}
+                  {%- elif _np_threshold == 'house' -%}{{ is_state('binary_sensor.ai_presence_degraded', 'on') }}
+                  {%- else -%}
+                    {%- set own = expand(presence_list) | map(attribute='entity_id') | list -%}
+                    {%- set total = own | count -%}
+                    {%- set dead = own | reject('has_value') | list | count -%}
+                    {%- set n = _np_threshold | int(0) -%}
+                    {%- set need = total if (n <= 0 or n > total) else n -%}
+                    {{ total > 0 and dead >= need }}
+                  {%- endif -%}
                 _r_active_index: >-
                   {% set ns = namespace(idx=-1) %}
+                  {% if not (_r_presence_down | bool(false)) %}
                   {% for s in presence_list %}
                     {% if ns.idx == -1 and is_state(s, 'on') %}
                       {% set ns.idx = loop.index0 %}
                     {% endif %}
                   {% endfor %}
+                  {% endif %}
                   {{ ns.idx }}
                 _r_satellite: >-
                   {% if _r_active_index | int(-1) >= 0 %}
                     {{ satellite_list[_r_active_index | int] | default('', true) }}
                   {% else %}
-                    {{ '' }}
+                    {{ _r_np_speaker }}
                   {% endif %}
                 _r_has_satellite: >-
                   {{ _r_satellite | default('', true) | length > 0 }}
@@ -4210,7 +4355,7 @@ actions:
             - alias: "R4 · Gate — satellite or fallback"
               condition: template
               value_template: >-
-                {{ _r_has_satellite or fallback_mode == 'mobile_push' }}
+                {{ _r_has_satellite or fallback == 'mobile_push' }}
 
             # ---------------------------------------------------------------
             # PRESENCE RETRIGGER — handle satellite changes between ticks

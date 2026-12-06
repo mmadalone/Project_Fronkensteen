@@ -65,3 +65,4 @@ Pairs with `packages/ai_focus_guard.yaml` which defines the kill switch, focus m
 - Social nudge logic: requires partner to be `home` for 30+ minutes AND user to be in a solo zone (workshop, bathroom). Designed to gently remind users to spend time with their partner.
 - Nudge delivery routes through the agent dispatcher for persona-appropriate TTS and uses the priority queue to respect ongoing conversations.
 - Nudge patterns are logged to L2 memory for retrospective analysis of ADHD patterns and nudge effectiveness.
+- `_is_in_workshop()` and `_is_sleeping()` return False instead of raising `KeyError` when the `workshop` or `bed` zone is removed from `entity_config.yaml` `fp2_zones`.

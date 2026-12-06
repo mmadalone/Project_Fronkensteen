@@ -67,6 +67,8 @@ The remaining per-user helpers (verbosity, humor, social style, pet peeves, etc.
 | Helper | Type | What to Set |
 |--------|------|-------------|
 | `input_text.ai_default_speaker` | text | Entity ID of your default speaker (e.g., `media_player.living_room`) |
+| `input_text.ai_no_presence_speaker` | text | Speaker for announcements when presence can't place anyone (e.g., `media_player.kitchen_speaker`; `media_player.` may be omitted). Leave empty to turn the fallback off |
+| `input_number.ai_presence_fallback_threshold` | number | How many presence sensors must be down before presence counts as down. 0 = all of them (default behaviour) |
 | `input_text.ai_default_tts_voice` | text | Default TTS voice identifier |
 | `input_text.ai_tts_zone_priority` | text | CSV of zones in priority order for speaker selection |
 | `input_text.ai_tts_restore_satellites` | text | CSV of satellite entity IDs to monitor during volume restore |

@@ -50,3 +50,4 @@ Core identity layer of the Voice Context Architecture. Computes per-person confi
 - Guest mode is a hard override: all confidence scores forced to 0, no exceptions.
 - The occupancy mode sensor incorporates WiFi staleness for Jessica -- if her WiFi is stale, she's treated as not home for occupancy purposes.
 - Deployed: 2026-03-01. Updated: 2026-03-06 (WiFi staleness for Jessica).
+- The WiFi-stale condition for the second household member is only judged while presence works: at least one zone is configured in `fp2_zones` and `binary_sensor.ai_presence_degraded` is not on (see `ai_presence_fallback-readme.md`). Without this, dead presence sensors made a home phone look "stale" and dropped that person from `sensor.occupancy_mode`.

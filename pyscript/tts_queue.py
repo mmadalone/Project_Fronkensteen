@@ -330,8 +330,9 @@ def _sanitize_tool_narration(text: str) -> str:
 # Structure:
 #   zone_speaker_map:  dict[zone_name → list[media_player entity_id]]  (ranked)
 #   zone_priority:     list[zone_name]  (scan order for presence)
-#   fp2_zone_entities: dict[binary_sensor entity_id → zone_name]
 #   all_speakers:      list[media_player entity_id]
+# The presence sensor for each zone is NOT cached: _zone_presence_entities()
+# reads entity_config.yaml fp2_zones from sensor.ai_zone_map on every call.
 _speaker_cache: dict | None = None
 
 
@@ -596,13 +597,8 @@ async def _ensure_speaker_cache() -> None:
             # Derive from zone_speaker_map keys if no helper
             zone_priority = list(zone_speaker_map.keys()) if zone_speaker_map else []
 
-        # 4. Build FP2 zone entities from map keys
-        fp2_zones = {
-            f"binary_sensor.fp2_presence_sensor_{z}": z
-            for z in zone_speaker_map
-        }
-
-        # 5. Derive ALL_SPEAKERS from unique speakers across all zones
+        # 4. Derive ALL_SPEAKERS from unique speakers across all zones
+        #    (zone presence sensors are read per call: _zone_presence_entities)
         seen = {}
         for speakers in zone_speaker_map.values():
             for s in speakers:
@@ -618,7 +614,6 @@ async def _ensure_speaker_cache() -> None:
         _speaker_cache = {
             "zone_speaker_map": zone_speaker_map,
             "zone_priority": zone_priority,
-            "fp2_zone_entities": fp2_zones,
             "all_speakers": all_speakers,
         }
 
@@ -634,7 +629,6 @@ async def _ensure_speaker_cache() -> None:
         _speaker_cache = {
             "zone_speaker_map": {},
             "zone_priority": [],
-            "fp2_zone_entities": {},
             "all_speakers": [],
         }
 
@@ -842,6 +836,49 @@ def _get_default_speaker() -> str:
     return "media_player.unknown"
 
 
+def _zone_presence_entities() -> dict | None:
+    """Zone → list of presence sensor entity IDs.
+
+    Read on every call from entity_config.yaml fp2_zones, which
+    state_bridge.py publishes on sensor.ai_zone_map. Zones that are not listed
+    there have no sensor and are never treated as occupied. Returns None while
+    sensor.ai_zone_map is not published yet (boot); the caller then uses the
+    legacy binary_sensor.fp2_presence_sensor_<zone> naming, as before.
+    """
+    try:
+        attrs = state.getattr("sensor.ai_zone_map")  # noqa: F821
+    except Exception:
+        return None
+    if not attrs:
+        return None
+    fp2 = attrs.get("fp2_zones")
+    if not isinstance(fp2, dict):
+        return None
+    zones = {}
+    for entity_id, zone in fp2.items():
+        if zone not in zones:
+            zones[zone] = []
+        zones[zone].append(entity_id)
+    return zones
+
+
+def _presence_fallback() -> tuple:
+    """(presence_down, no_presence_speaker), from binary_sensor.ai_presence_degraded.
+
+    The ai_presence_fallback package resolves the house-wide no-presence
+    speaker (input_text.ai_no_presence_speaker): '' when it is not set, not
+    available, or nobody is home. "Presence down" only counts when there is a
+    speaker to use, so with none set, presence routing is unchanged.
+    """
+    try:
+        degraded = state.get("binary_sensor.ai_presence_degraded")  # noqa: F821
+        attrs = state.getattr("binary_sensor.ai_presence_degraded") or {}  # noqa: F821
+    except Exception:
+        return False, ""
+    speaker = str(attrs.get("no_presence_speaker") or "").strip()
+    return (degraded == "on" and speaker != ""), speaker
+
+
 async def _resolve_speaker(target_mode: str, target: str | None) -> str | list[str]:
     try:
         await _ensure_speaker_cache()
@@ -856,24 +893,44 @@ async def _resolve_speaker(target_mode: str, target: str | None) -> str | list[s
         if target_mode == "broadcast":
             return all_speakers
 
-        # Scan zones in priority order; pick first available speaker in winning zone
-        for zone in zone_priority:
-            fp2_entity = f"binary_sensor.fp2_presence_sensor_{zone}"
-            try:
-                if state.get(fp2_entity) != "on":  # noqa: F821
+        # Presence routing. When presence is down (ai_presence_fallback package)
+        # the zone scan is skipped and the no-presence speaker is used. Otherwise
+        # zones are scanned in priority order; when no sensor sees anyone, the
+        # no-presence speaker is used, else the default speaker as before.
+        presence_down, np_speaker = _presence_fallback()
+        if not presence_down:
+            zone_entities = _zone_presence_entities()
+            for zone in zone_priority:
+                if zone_entities is None:
+                    sensors = [f"binary_sensor.fp2_presence_sensor_{zone}"]
+                else:
+                    sensors = zone_entities.get(zone, [])
+                occupied = False
+                for sensor in sensors:
+                    try:
+                        if state.get(sensor) == "on":  # noqa: F821
+                            occupied = True
+                            break
+                    except Exception:
+                        continue
+                if not occupied:
                     continue
-            except Exception:
-                continue
-            speakers = zone_speaker_map.get(zone, [])
-            for speaker in speakers:
-                try:
-                    spk_state = state.get(speaker)  # noqa: F821
-                    if spk_state not in ("unavailable", None):
-                        return speaker
-                except Exception:
-                    continue
-            # All speakers in this zone unavailable — try next zone
+                speakers = zone_speaker_map.get(zone, [])
+                for speaker in speakers:
+                    try:
+                        spk_state = state.get(speaker)  # noqa: F821
+                        if spk_state not in ("unavailable", None):
+                            return speaker
+                    except Exception:
+                        continue
+                # All speakers in this zone unavailable — try next zone
 
+        if np_speaker:
+            log.debug(  # noqa: F821
+                f"tts_queue: no-presence speaker {np_speaker} "
+                f"({'presence down' if presence_down else 'nobody detected'})"
+            )
+            return np_speaker
         return _get_default_speaker()
     except Exception as exc:
         log.error(  # noqa: F821

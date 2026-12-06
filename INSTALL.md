@@ -127,7 +127,7 @@ homeassistant:
   packages: !include_dir_named packages
 ```
 
-**46 package files.** These define template sensors, automations, scripts, and some helpers.
+**47 package files.** These define template sensors, automations, scripts, and some helpers.
 
 ---
 
