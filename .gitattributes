@@ -1,2 +1,4 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+# Auto detect text files and perform LF normalization.
+# eol=lf: check out with LF on every OS. The files are synced in from Home
+# Assistant with LF, so a CRLF checkout made them show as modified (2026-12-06).
+* text=auto eol=lf

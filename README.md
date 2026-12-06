@@ -19,7 +19,7 @@ Five AI personas with distinct personalities run a house from a Raspberry Pi 5. 
 | YAML packages | 46 |
 | Pyscript modules | 46 (exposing 175 services) |
 | Assist Pipelines | 23 across 3 languages (the 5 personas with their Standard, Bedtime and Music variants, plus extra voices) |
-| LLM agent tools | 27 functions across 5 conversation modes |
+| LLM agent tools | 29 functions across 5 conversation modes (27 in Standard) |
 | Helper entities | 252 (+ 68 runtime state sensors) |
 | Presence zones | 8 (Aqara FP2, multi-room) |
 | Languages | 3 (English, Spanish, Catalan) |
