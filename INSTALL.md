@@ -96,16 +96,19 @@ pyscript/*.py                    -> /config/pyscript/
 pyscript/modules/shared_utils.py -> /config/pyscript/modules/shared_utils.py
 ```
 
-**Files to copy (44 modules + 1 shared utility):**
-- `agent_dispatcher.py`, `agent_whisper.py`, `away_patterns.py`, `calendar_promote.py`
-- `common_utilities.py`, `contact_history.py`, `conversation_sensor.py`, `duck_manager.py`
-- `email_promote.py`, `entity_history.py`, `entropy_correlator.py`, `focus_guard.py`
+**Files to copy (45 modules + 1 shared utility):**
+- `agent_dispatcher.py`, `agent_whisper.py`, `automation_trace_watchdog.py`, `away_patterns.py`
+- `calendar_promote.py`, `common_utilities.py`, `contact_history.py`, `conversation_sensor.py`
+- `duck_manager.py`, `email_promote.py`, `email_reader.py`, `entity_history.py`
+- `entropy_correlator.py`, `focus_guard.py`, `listen_history.py`, `ma_phone_transfer.py`
 - `media_promote.py`, `memory.py`, `music_composer.py`, `music_taste.py`
-- `notification_dedup.py`, `predictive_schedule.py`, `presence_identity.py`, `presence_patterns.py`
-- `proactive_briefing.py`, `project_promote.py`, `routine_fingerprint.py`, `satellite_idle_reset.py`
-- `scene_learner.py`, `sleep_config.py`, `state_bridge.py`, `system_health.py`
+- `notification_dedup.py`, `person_phones.py`, `predictive_schedule.py`, `presence_identity.py`
+- `presence_patterns.py`, `proactive_briefing.py`, `project_promote.py`, `radio_klara.py`
+- `routine_fingerprint.py`, `satellite_idle_reset.py`, `scene_learner.py`, `sleep_config.py`
+- `spotify_connect_token.py`, `spotify_follow_me.py`, `state_bridge.py`, `system_health.py`
 - `system_recovery.py`, `theatrical_mode.py`, `therapy_session.py`, `toggle_audit.py`
 - `tts_queue.py`, `user_interview.py`, `voice_handoff.py`, `voice_session.py`
+- `watch_history.py`
 - `modules/shared_utils.py`
 
 ---
@@ -166,7 +169,7 @@ automation/*.yaml -> /config/blueprints/automation/madalone/
 script/*.yaml     -> /config/blueprints/script/madalone/
 ```
 
-**77 automation blueprints + 34 script blueprints.** These are templates — they don't do anything until you create instances (Step 12).
+**80 automation blueprints + 36 script blueprints.** These are templates — they don't do anything until you create instances (Step 12).
 
 ---
 

@@ -8,11 +8,11 @@ Project Fronkensteen uses Home Assistant `input_*` helpers for user configuratio
 
 | Tier | Count | Source File(s) | Description |
 |------|-------|---------------|-------------|
-| **Essential** | 218 | `helpers_input_boolean.yaml`, `helpers_input_text.yaml`, `helpers_input_number.yaml`, `helpers_input_select.yaml`, `helpers_input_datetime.yaml`, `helpers_input_button.yaml`, `helpers_counter.yaml` | Core helpers. Kill switches, user-facing config, system state. |
+| **Essential** | 252 | `helpers_input_boolean.yaml`, `helpers_input_text.yaml`, `helpers_input_number.yaml`, `helpers_input_select.yaml`, `helpers_input_datetime.yaml`, `helpers_input_button.yaml`, `helpers_counter.yaml` | Core helpers. Kill switches, user-facing config, system state. |
 | **Per-User** | 80 | `packages/ai_per_user_helpers.yaml` | Cloned per household member. Profiles, schedules, privacy thresholds. |
 | **Dev Tuning** | 126 | `packages/ai_dev_helpers.yaml` | Algorithm parameters. All have safe defaults hardcoded in pyscript modules. Optional. |
 
-**Total: 424 helpers**
+**Total: 458 helpers**
 
 > **Dev Tuning helpers are entirely optional.** Every pyscript module has a hardcoded fallback for each parameter. Install the dev tuning package only if you want to fine-tune algorithm behavior from the UI.
 

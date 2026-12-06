@@ -9,7 +9,7 @@ How the pieces fit together.
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                     TIER 2 — BLUEPRINTS (Features)                      │
-│  79 automation + 34 script blueprints                                   │
+│  80 automation + 36 script blueprints                                   │
 │  User-facing features: bedtime, wake-up, notifications, banter,         │
 │  briefings, music, calendar, theatrical debates, therapy, privacy       │
 │                                                                         │
@@ -37,7 +37,7 @@ How the pieces fit together.
            ▼                                                              │
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                    TIER 1 — PYSCRIPT (Engine)                           │
-│  38 Python modules · 168 services                                       │
+│  46 Python modules · 175 services                                       │
 │                                                                         │
 │  Infrastructure: shared_utils (all modules), common_utilities (LLM)     │
 │  Core: memory.py (SQLite + FTS5 + vec0, called by 25+ modules)          │
@@ -60,7 +60,7 @@ How the pieces fit together.
 │  /config/pyscript/model_pricing.json — OpenRouter pricing cache         │
 │  /config/pyscript/entity_config.yaml — hardware entity mapping          │
 │  /config/pyscript/tts_speaker_config.json — zone-to-speaker map        │
-│  helpers_input_*.yaml — user configuration (215 helpers)                │
+│  helpers_input_*.yaml — user configuration (251 helpers)                │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -68,7 +68,7 @@ How the pieces fit together.
 
 ## Module Map
 
-38 pyscript modules organized by function.
+46 pyscript modules organized by function.
 
 ### Infrastructure (imported by all modules)
 
@@ -102,7 +102,8 @@ How the pieces fit together.
 | `email_promote.py` | `email_promote_*` | Email priority filtering, LLM summarization, sender classification. |
 | `calendar_promote.py` | `calendar_promote_*`, `calendar_create_event`, `calendar_find_events`, `calendar_delete_event`, `calendar_edit_event` | Calendar sync, voice CRUD, event injection into context. |
 | `media_promote.py` | `media_promote_*` | Sonarr/Radarr integration. Upcoming releases, recent downloads. |
-| `project_promote.py` | `project_promote_*` | External project tracking integration. |
+| `project_promote.py` | `project_promote_now` | Reads `/config/projects/*.md` and promotes active/blocked projects to hot context, L2 memory and briefings. Fires `ai_project_status_changed` when a project's status changes. |
+| `email_reader.py` | `email_inbox_query`, `email_inbox_health` | On-demand inbox reader behind the agents' email tool (the pull counterpart to `email_promote`). Read-only IMAP, privacy-gated. |
 | `proactive_briefing.py` | `proactive_briefing_now`, `proactive_build_briefing` | Assembles briefings from 8 content sections. Calls dispatcher for TTS voice. Most interconnected content module. |
 
 ### Presence & Identity
@@ -113,6 +114,7 @@ How the pieces fit together.
 | `presence_patterns.py` | `presence_patterns_*` | Markov transition probabilities from zone history. Predicts next zone. |
 | `away_patterns.py` | `away_patterns_*` | Departure/return prediction. Multi-trip tracking, entropy-based confidence. |
 | `routine_fingerprint.py` | `routine_fingerprint_*` | Greedy Markov chains from zone sequences. Stage tracking, ETA, deviation detection. |
+| `person_phones.py` | `person_phones_refresh` | Finds each person's Companion App phone and its sensors, and publishes them on `sensor.ai_person_phones`, so no module hardcodes a phone. |
 
 ### Scheduling & Sleep
 
@@ -133,19 +135,32 @@ How the pieces fit together.
 | `therapy_session.py` | `therapy_session_start`, `therapy_session_end`, `save_therapy_turn`, `therapy_report` | Guided psychoanalysis sessions. Session lifecycle, report generation, memory integration. |
 | `user_interview.py` | `user_interview_*` | 9-category preference elicitation. Pre-seeds from memory. Populates per-user helpers. |
 
+
+### Media Tracking & Playback
+
+| Module | Services | Role |
+|--------|----------|------|
+| `listen_history.py` | `listen_history_*` | Music listening sessions with duration, logged to L2 memory. |
+| `watch_history.py` | `watch_history_*` | Kodi watch history: what was watched and for how long, logged to L2 memory. |
+| `radio_klara.py` | `radio_klara_*` | Radio now-playing awareness for the agents: per-station schedule cache with a scheduled refresh. |
+| `spotify_follow_me.py` | `spotify_follow_me_transfer` | Spotify Connect follow-me: moves playback to the room you're in. |
+| `spotify_connect_token.py` | `spotify_connect_token_check` | Spotify Connect desktop-token health check and keep-alive. |
+| `ma_phone_transfer.py` | `ma_phone_transfer` | Moves a Music Assistant queue from a phone Home Assistant can't see to a room speaker. |
+
 ### System
 
 | Module | Services | Role |
 |--------|----------|------|
 | `system_health.py` | — (sensor only) | Validates 7 subsystems every 30 min. Weighted scoring, state transitions. |
 | `system_recovery.py` | — (event-driven) | 7 recovery playbooks, exponential backoff, circuit breaker. Triggered by health events. |
-| `state_bridge.py` | `set_sensor_value`, `save_budget_state` | Generic bridge service for blueprints that can't call `state.set()`. Seeds 62 sensors on startup. |
+| `state_bridge.py` | `set_sensor_value`, `save_budget_state` | Generic bridge service for blueprints that can't call `state.set()`. Seeds 68 sensors on startup. |
 | `toggle_audit.py` | — (auto-triggered) | Source-attributed logging of every AI kill switch change. SQLite storage. |
 | `conversation_sensor.py` | — (event-triggered) | Tracks conversation metrics. Captures `extended_openai_conversation.conversation.finished` events. |
 | `entity_history.py` | `entity_history_query` | HA recorder queries for agents. |
 | `entropy_correlator.py` | `entropy_correlate` | Cross-source entropy pattern analysis. |
 | `satellite_idle_reset.py` | — (auto-triggered) | Resets idle voice satellites to default pipeline. |
 | `contact_history.py` | `contact_history_*` | Per-contact message logging with LLM batch compression. |
+| `automation_trace_watchdog.py` | `automation_trace_watchdog_scan` | Surfaces silent automation failures found in automation traces. |
 
 ---
 
@@ -179,7 +194,7 @@ Pyscript module              Blueprint/Package automation
 event.fire("ai_foo", data)  →  trigger: event: ai_foo
 ```
 
-9 key custom events connect modules:
+10 key custom events connect modules:
 
 | Event | Fired By | Consumed By |
 |-------|----------|-------------|
@@ -192,6 +207,7 @@ event.fire("ai_foo", data)  →  trigger: event: ai_foo
 | `ai_health_category_degraded` | system_health | system_recovery |
 | `ai_recovery_exhausted` | system_recovery | system_recovery package (alert) |
 | `tts_queue_item_completed` | tts_queue | theatrical_mode, focus_guard |
+| `ai_project_status_changed` | project_promote | project_sync blueprint (status-change notification) |
 
 ### 4. Helper Flow (configuration)
 
@@ -201,7 +217,7 @@ User (UI/dashboard)     Helper entity              Pyscript / Blueprint
 sets value          →   input_boolean.ai_foo   ←   reads via state.get()
 ```
 
-Helpers are the user's configuration API. 457 helpers across 3 tiers (215 Essential, 80 Per-User, 162 Dev Tuning). Pyscript modules and blueprints read them; users and the dashboard write them. System-managed helpers (timestamps, flags) are written by code.
+Helpers are the user's configuration API. 458 helpers across 3 tiers (252 Essential, 80 Per-User, 126 Dev Tuning). Pyscript modules and blueprints read them; users and the dashboard write them. System-managed helpers (timestamps, flags) are written by code.
 
 ---
 
@@ -365,7 +381,7 @@ L1 is injected into every agent system prompt via the `ai_context_hot.yaml` pack
 ```
 /config/
 ├── pyscript/
-│   ├── *.py                          38 modules (engine)
+│   ├── *.py                          45 modules (engine)
 │   ├── modules/shared_utils.py       Shared library
 │   ├── entity_config.yaml            Hardware entity mapping
 │   ├── tts_speaker_config.json       Zone-to-speaker map
@@ -373,10 +389,10 @@ L1 is injected into every agent system prompt via the `ai_context_hot.yaml` pack
 │   ├── model_pricing.json            LLM pricing cache (auto-generated)
 │   └── budget_state.json             Budget persistence (auto-generated)
 ├── packages/
-│   └── ai_*.yaml                     44 packages (glue layer)
-├── automation/*.yaml                  79 automation blueprints (features)
-├── script/*.yaml                      34 script blueprints (features)
-├── helpers_input_*.yaml              7 helper definition files (215 entities)
+│   └── ai_*.yaml                     46 packages (glue layer)
+├── automation/*.yaml                  80 automation blueprints (features)
+├── script/*.yaml                      36 script blueprints (features)
+├── helpers_input_*.yaml              6 helper definition files (251 entities)
 ├── helpers_counter.yaml              Counter helpers
 ├── memory.db                         L2 memory database (auto-created)
 ├── ai-dashboard.yaml                 6-tab management dashboard
