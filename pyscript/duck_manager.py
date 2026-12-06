@@ -37,10 +37,17 @@ from shared_utils import build_result_entity_name, load_entity_config
 #   duck_manager_status takes notify=true to post its report as a
 #   persistent notification. Crash recovery now resumes media that ducking
 #   paused (the startup handler declares _was_playing global).
+# v1.1.16: crash recovery resumes paused media only when the snapshot is at
+#   most SNAPSHOT_RESUME_MAX_AGE_S (10 min) old; volumes are always restored.
+#   The snapshot records saved_at; older files fall back to their mtime.
 # =============================================================================
 
 RESULT_ENTITY = "sensor.ai_duck_manager_status"
 SNAPSHOT_FILE = Path("/config/pyscript/duck_snapshot.json")
+# Crash recovery resumes media paused by a duck only from a snapshot younger
+# than this. Older (HA was down a while): volumes are restored, media stays
+# paused, so music doesn't start on its own hours later.
+SNAPSHOT_RESUME_MAX_AGE_S = 600
 
 # ── State ─────────────────────────────────────────────────────────────────────
 _satellite_triggers = []       # holds factory-created trigger references (keep alive)
@@ -400,9 +407,14 @@ def _save_snapshot_sync(snapshot: dict, path: str) -> bool:
 @pyscript_executor  # noqa: F821
 def _load_snapshot_sync(path: str) -> dict:
     import json as _json
+    import os as _os
     try:
         with open(path, "r") as f:
-            return _json.loads(f.read())
+            data = _json.loads(f.read())
+        if isinstance(data, dict) and "saved_at" not in data:
+            # Snapshots written before v1.1.16 carry no timestamp: use the file's.
+            data["saved_at"] = _os.path.getmtime(path)
+        return data
     except Exception:
         return {}
 
@@ -417,7 +429,11 @@ def _clear_snapshot_sync(path: str) -> None:
 
 
 async def _save_snapshot():
-    data = {"volumes": dict(_volume_snapshot), "was_playing": dict(_was_playing)}
+    data = {
+        "volumes": dict(_volume_snapshot),
+        "was_playing": dict(_was_playing),
+        "saved_at": time.time(),
+    }
     _save_snapshot_sync(data, str(SNAPSHOT_FILE))
 
 
@@ -1383,12 +1399,25 @@ async def _duck_manager_startup():
     # Crash recovery: restore from snapshot if present
     snapshot = await _load_snapshot()
     if snapshot:
+        # Popped first, so an old flat-format snapshot never treats it as a volume.
+        saved_at = snapshot.pop("saved_at", None)
+        try:
+            age = time.time() - float(saved_at)
+        except (TypeError, ValueError):
+            age = None
         # Handle both old format (flat dict) and new format (nested dict)
         if "volumes" in snapshot:
             _volume_snapshot = snapshot.get("volumes", {})
             _was_playing = snapshot.get("was_playing", {})
         else:
             _volume_snapshot = snapshot  # backward compat with old format
+        if _was_playing and (age is None or age > SNAPSHOT_RESUME_MAX_AGE_S):
+            age_txt = "of unknown age" if age is None else f"{age / 60:.0f} min old"
+            log.warning(  # noqa: F821
+                f"duck_manager: crash recovery — snapshot is {age_txt}; "
+                f"restoring volumes but not resuming {list(_was_playing.keys())}"
+            )
+            _was_playing = {}
         log.warning(  # noqa: F821
             f"duck_manager: crash recovery — restoring "
             f"{len(_volume_snapshot)} volumes"
