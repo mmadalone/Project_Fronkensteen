@@ -3339,23 +3339,34 @@ async def memory_purge_expired(grace_days: int | None = None):
     }
 
 
-@service(supports_response="only")  # noqa: F821
+# Overlap guard (v1.1.14): the AI dashboard button calls this without a
+# response now, and a double tap must not start two rebuilds at once.
+_reindex_in_flight: int = 0
+
+
+@service(supports_response="optional")  # noqa: F821
 async def memory_reindex_fts():
     """
     yaml
     name: Memory Reindex FTS
     description: Rebuild the FTS index from the main table. Useful when mem_fts is empty or out of sync.
     """
+    global _reindex_in_flight
     if _is_test_mode():
         log.info("memory [TEST]: would reindex FTS")  # noqa: F821
         return {"status": "test_mode_skip"}
+    if _reindex_in_flight > 0:
+        return {"status": "skipped", "op": "reindex_fts", "reason": "in_flight"}
 
+    _reindex_in_flight += 1
     try:
         before, after = await _memory_reindex_fts_db()
     except Exception as e:
         log.error(f"memory_reindex_fts failed: {e}")  # noqa: F821
         _set_result("error", op="reindex_fts", error=str(e))
         return {"status": "error", "op": "reindex_fts", "error": str(e)}
+    finally:
+        _reindex_in_flight -= 1
 
     _set_result("ok", op="reindex_fts", removed=before, inserted=after)
     return {
@@ -3367,7 +3378,7 @@ async def memory_reindex_fts():
 
 
 @time_trigger("startup")  # noqa: F821
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def memory_health_check():
     """
     yaml
@@ -3726,7 +3737,12 @@ def _memory_archive_db_sync(
             "protected_skipped": 0, "dry_run": dry_run}
 
 
-@service(supports_response="only")  # noqa: F821
+# Overlap guard (v1.1.14): the AI dashboard button calls this without a
+# response now, and a double tap must not archive twice.
+_archive_in_flight: int = 0
+
+
+@service(supports_response="optional")  # noqa: F821
 async def memory_archive(dry_run: bool = False):
     """
     yaml
@@ -3742,6 +3758,7 @@ async def memory_archive(dry_run: bool = False):
         selector:
           boolean:
     """
+    global _archive_in_flight
     if _is_test_mode():
         log.info("memory [TEST]: would run archive (dry_run=%s)", dry_run)  # noqa: F821
         return {"status": "test_mode_skip"}
@@ -3773,6 +3790,10 @@ async def memory_archive(dry_run: bool = False):
     if not protection_tags:
         protection_tags = ["important", "remember", "pinned", "permanent"]
 
+    if _archive_in_flight > 0:
+        return {"status": "skipped", "op": "archive", "reason": "in_flight"}
+
+    _archive_in_flight += 1
     try:
         result = _memory_archive_db_sync(target_count, protection_tags, recency_days, bool(dry_run))
         if result.get("vec_problem") and result.get("archived"):
@@ -3784,10 +3805,20 @@ async def memory_archive(dry_run: bool = False):
             result["archived"], result["before_count"], result["after_count"],
             result["target_count"], result["protected_skipped"], result["dry_run"],
         )
+        # Report on sensor.memory_result too: a dashboard button gets no response.
+        _set_result(
+            "ok", op="archive",
+            archived=result["archived"], before_count=result["before_count"],
+            after_count=result["after_count"], target_count=result["target_count"],
+            protected_skipped=result["protected_skipped"], dry_run=result["dry_run"],
+        )
         return result
     except Exception as e:
         log.error(f"memory_archive failed: {e}")  # noqa: F821
+        _set_result("error", op="archive", error=str(e))
         return {"status": "error", "op": "archive", "error": str(e)}
+    finally:
+        _archive_in_flight -= 1
 
 
 @pyscript_executor  # noqa: F821
@@ -3913,7 +3944,7 @@ def _memory_archive_restore_db_sync(key: str) -> dict[str, Any]:
     return {"restored": False, "key": key, "error": "db_error"}
 
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def memory_archive_restore(key: str = "", reembed: bool = True):
     """
     yaml
@@ -3946,11 +3977,15 @@ async def memory_archive_restore(key: str = "", reembed: bool = True):
             k = state.get("input_text.ai_memory_edit_key").strip()  # noqa: F821
         except (TypeError, AttributeError, NameError):
             k = ""
+    # Every outcome is also written to sensor.memory_result (last write, after
+    # any re-embed): a dashboard button gets no response (v1.1.14).
     if not k:
+        _set_result("error", op="archive_restore", error="key_empty")
         return {"status": "error", "op": "archive_restore", "error": "key_empty"}
     try:
         result = _memory_archive_restore_db_sync(k)
         if not result.get("restored"):
+            _set_result("error", op="archive_restore", key=k, error=result.get("error", "unknown"))
             return {"status": "error", "op": "archive_restore", "error": result.get("error", "unknown")}
         # Re-embed if requested and vec is available
         if reembed and _VEC_AVAILABLE:
@@ -3959,9 +3994,11 @@ async def memory_archive_restore(key: str = "", reembed: bool = True):
             except Exception as e:
                 log.warning("memory_archive_restore: re-embed failed for %s: %s", k, e)  # noqa: F821
         log.info("memory_archive_restore: restored key=%s, reembed=%s", k, reembed)  # noqa: F821
+        _set_result("ok", op="archive_restore", key=k, reembedded=reembed and _VEC_AVAILABLE)
         return {"status": "ok", "op": "archive_restore", "key": k, "reembedded": reembed and _VEC_AVAILABLE}
     except Exception as e:
         log.error(f"memory_archive_restore failed: {e}")  # noqa: F821
+        _set_result("error", op="archive_restore", key=k, error=str(e))
         return {"status": "error", "op": "archive_restore", "error": str(e)}
 
 
@@ -4021,7 +4058,7 @@ ARCHIVE_BROWSE_SENSOR = "sensor.ai_memory_archive_browse"
 RELATED_BROWSE_SENSOR = "sensor.ai_memory_related_browse"
 
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def memory_browse(query: str = "", limit: int = 10):
     """
     yaml
@@ -4246,7 +4283,7 @@ async def memory_related_browse(key: str = ""):
 
 # ── Memory Editor Services (Dashboard V2.1) ──────────────────────────────────
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def memory_edit():
     """Read key/value/tags/scope from dashboard helpers, call memory_set."""
     if _is_test_mode():
@@ -4263,7 +4300,7 @@ async def memory_edit():
     return await memory_set(key=key, value=value, scope=scope, tags=tags, force_new=True)
 
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def memory_delete():
     """Read key from dashboard helper, call memory_forget."""
     if _is_test_mode():
@@ -4276,7 +4313,7 @@ async def memory_delete():
     return await memory_forget(key=key)
 
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def memory_load():
     """Load a memory entry into the dashboard edit fields."""
     if _is_test_mode():

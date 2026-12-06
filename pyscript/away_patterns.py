@@ -73,6 +73,10 @@ from shared_utils import (
 # I-40a hardening: G1–G12, G14 (2026-03-12)
 # G13 Phase 1: entropy-based predictability — observe only (2026-03-26)
 # Deployed: 2026-03-12
+# Updated: 2026-12-06 (v1.1.14) — away_extract_cycles and
+#   away_rebuild_patterns are supports_response="optional", so the AI
+#   dashboard buttons can call them (a button can't ask for a response).
+#   Extract and rebuild never overlap: each skips while the other runs.
 # =============================================================================
 
 RECORDER_DB = Path("/config/home-assistant_v2.db")
@@ -122,6 +126,7 @@ _local_return_cache: dict[tuple[str, str, str], list] = {}     # mixed float|dic
 _local_count_cache: dict[tuple[str, str], dict[str, Any]] = {}
 _departure_ts: dict[str, list[float]] = {}  # I-40b: person → FIFO queue of dep timestamps
 _rebuild_in_progress = False
+_extract_in_flight: int = 0   # v1.1.14: overlap guard for away_extract_cycles
 _tracker_triggers = []         # factory-created trigger references (keep alive)
 result_entity_name: dict[str, str] = {}
 _prediction_log: list[dict] = []  # I-40a G12: accuracy tracking
@@ -1262,13 +1267,30 @@ async def _log_prediction_accuracy(person: str, actual_return_hour: float,
 
 # ── Services ─────────────────────────────────────────────────────────────────
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def away_extract_cycles(lookback_days=0):
     """Extract away cycles from recorder DB and build frequency tables.
 
     Args:
         lookback_days: Days of recorder history to query (0 = use helper).
     """
+    # Overlap guard (v1.1.14): the AI dashboard button calls this without a
+    # response now. A second tap is skipped, and so is a tap during a rebuild
+    # (the rebuild deletes the patterns, then re-extracts on its own).
+    global _extract_in_flight
+    if _rebuild_in_progress:
+        return {"status": "skipped", "reason": "rebuild_in_progress"}
+    if _extract_in_flight > 0:
+        return {"status": "skipped", "reason": "in_flight"}
+    _extract_in_flight += 1
+    try:
+        return await _extract_cycles_run(lookback_days)
+    finally:
+        _extract_in_flight -= 1
+
+
+async def _extract_cycles_run(lookback_days=0):
+    """Body of away_extract_cycles; away_rebuild_patterns calls it directly."""
     try:
         test_mode = _is_test_mode()
         days = int(lookback_days) if lookback_days else _get_lookback_days()
@@ -1733,12 +1755,16 @@ async def _predict_return_inner(person=""):
     return {"status": "ok", "predictions": predictions}
 
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def away_rebuild_patterns():
     """Full rebuild: delete old away patterns, re-extract from recorder, re-store."""
     global _rebuild_in_progress, _local_duration_cache, _local_return_cache, _local_count_cache
     if _rebuild_in_progress:
         return {"status": "skipped", "reason": "rebuild_in_progress"}
+    if _extract_in_flight > 0:
+        # A dashboard extract is still storing patterns; deleting under it
+        # would leave a partial set (v1.1.14).
+        return {"status": "skipped", "reason": "extract_in_progress"}
 
     _rebuild_in_progress = True
     try:
@@ -1774,7 +1800,7 @@ async def away_rebuild_patterns():
             log.info(f"away [TEST]: rebuild deleted {deleted} L2 entries")  # noqa: F821
 
         # Re-extract
-        result = await away_extract_cycles(lookback_days=0)
+        result = await _extract_cycles_run(lookback_days=0)
 
         _set_result("ok", operation="rebuild", deleted=deleted,
                      cycles_found=result.get("cycles_found", 0),

@@ -115,7 +115,7 @@ The section numbers are preserved across files for cross-referencing.
 
 ## Full Table of Contents
 
-**15 top-level sections · ~242 subsections · 93 anti-patterns (88 AP codes + 5 sub-items) · 8 security checks · 10 files · 116 madalone blueprints (80 automation + 36 script)** *(recounted 2026-12-06)*
+**15 top-level sections · ~242 subsections · 94 anti-patterns (89 AP codes + 5 sub-items) · 8 security checks · 10 files · 116 madalone blueprints (80 automation + 36 script)** *(recounted 2026-12-06)*
 
 ### [Core Philosophy](00_core_philosophy.md)
 
@@ -237,7 +237,7 @@ The section numbers are preserved across files for cross-referencing.
 ### [Anti-Patterns & Workflow](06_anti_patterns_and_workflow.md)
 
 - **§10** — Anti-Patterns (Never Do These)
-  - §10 scan tables — AP-01 through AP-91, grouped by domain (Core, ESPHome, MA, Pyscript, Dev Env) with severity tiers
+  - §10 scan tables — AP-01 through AP-92, grouped by domain (Core, ESPHome, MA, Pyscript, Dev Env) with severity tiers
   - §10.5 — Security review checklist (S1–S8, runs after scan tables)
   - General prose (1–24, 42)
   - ESPHome (25–29)

@@ -63,6 +63,10 @@ from shared_utils import build_result_entity_name, resolve_active_user, set_last
 #     tags: "dispatch keywords rick"
 #
 # Deployed: 2026-03-01
+# Updated: 2026-12-06 (v1.1.14) — the four keyword services are
+#   supports_response="optional", so the AI dashboard buttons can call them
+#   (a button can't ask for a response). Add/remove/clear errors now show
+#   as a notice on sensor.ai_keyword_display (_keyword_notice).
 # =============================================================================
 
 # Log policy: log.info for user-visible events, startup, errors.
@@ -1520,7 +1524,36 @@ async def agent_dispatcher_startup():
 
 # ── Keyword Manager Services (Dashboard V2.1) ────────────────────────────────
 
-@service(supports_response="only")  # noqa: F821
+def _keyword_notice(op: str, error: str, keyword: str = "") -> dict:
+    """Show a keyword error on the AI dashboard's keyword card; return the error result.
+
+    The keyword services are supports_response="optional" since v1.1.14, and the
+    dashboard buttons call them without asking for a response, so an error would
+    otherwise show nothing. Adds a notice attribute to sensor.ai_keyword_display
+    and keeps its other attributes. The next dispatcher_load_keywords replaces
+    all attributes, which clears the notice.
+    """
+    messages = {
+        "no_agent": "Select an agent first.",
+        "no_keyword": "Type a keyword first.",
+        "already_exists": f"'{keyword}' is already one of this agent's keywords.",
+        "no_entry": "This agent has no stored keywords.",
+        "not_found": f"'{keyword}' is not one of this agent's keywords.",
+    }
+    # The sensor may not exist yet (no Load since startup); a bare state.get on
+    # a missing entity raises NameError (AP-91).
+    try:
+        current = state.get(KEYWORD_DISPLAY_ENTITY)  # noqa: F821
+        attrs = dict(state.getattr(KEYWORD_DISPLAY_ENTITY) or {})  # noqa: F821
+    except Exception:
+        current, attrs = "none", {}
+    attrs["friendly_name"] = "AI Keyword Display"
+    attrs["notice"] = messages.get(error, error)
+    state.set(KEYWORD_DISPLAY_ENTITY, value=current or "none", new_attributes=attrs)  # noqa: F821
+    return {"status": "error", "op": op, "error": error}
+
+
+@service(supports_response="optional")  # noqa: F821
 async def dispatcher_load_keywords():
     """Load keywords for selected agent from L2 memory and display."""
     if _is_test_mode():
@@ -1585,7 +1618,7 @@ async def dispatcher_load_keywords():
         return {"status": "ok", "op": "load_keywords", "agent": agent, "count": 0}
 
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def dispatcher_add_keyword():
     """Add a keyword to the selected agent's routing keywords."""
     if _is_test_mode():
@@ -1598,9 +1631,9 @@ async def dispatcher_add_keyword():
     manual = state.get("input_boolean.ai_keyword_manual") == "on"  # noqa: F821
 
     if not agent or agent == "none":
-        return {"status": "error", "op": "add_keyword", "error": "no_agent"}
+        return _keyword_notice("add_keyword", "no_agent")
     if not keyword:
-        return {"status": "error", "op": "add_keyword", "error": "no_keyword"}
+        return _keyword_notice("add_keyword", "no_keyword")
 
     # Load existing keywords
     existing = []
@@ -1615,7 +1648,7 @@ async def dispatcher_add_keyword():
     # Check if already exists (in either form)
     existing_lower = [k.lower().lstrip("!") for k in existing]
     if keyword.lower() in existing_lower:
-        return {"status": "error", "op": "add_keyword", "error": "already_exists"}
+        return _keyword_notice("add_keyword", "already_exists", keyword)
 
     new_kw = f"!{keyword}" if manual else keyword
     existing.append(new_kw)
@@ -1637,7 +1670,7 @@ async def dispatcher_add_keyword():
     return {"status": "ok", "op": "add_keyword", "agent": agent, "keyword": new_kw}
 
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def dispatcher_remove_keyword():
     """Remove a keyword from the selected agent's routing keywords."""
     if _is_test_mode():
@@ -1649,9 +1682,9 @@ async def dispatcher_remove_keyword():
     keyword = (state.get("input_text.ai_keyword_remove") or "").strip().lower()  # noqa: F821
 
     if not agent or agent == "none":
-        return {"status": "error", "op": "remove_keyword", "error": "no_agent"}
+        return _keyword_notice("remove_keyword", "no_agent")
     if not keyword:
-        return {"status": "error", "op": "remove_keyword", "error": "no_keyword"}
+        return _keyword_notice("remove_keyword", "no_keyword")
 
     # Load existing
     try:
@@ -1662,14 +1695,14 @@ async def dispatcher_remove_keyword():
         resp = {"status": "error"}
 
     if not resp or resp.get("status") != "ok":
-        return {"status": "error", "op": "remove_keyword", "error": "no_entry"}
+        return _keyword_notice("remove_keyword", "no_entry")
 
     existing = [k.strip() for k in resp.get("value", "").split(",") if k.strip()]
     # Remove both !keyword and keyword forms
     filtered = [k for k in existing if k.lower().lstrip("!") != keyword.lower()]
 
     if len(filtered) == len(existing):
-        return {"status": "error", "op": "remove_keyword", "error": "not_found"}
+        return _keyword_notice("remove_keyword", "not_found", keyword)
 
     new_value = ",".join(filtered)
     result = pyscript.memory_set(  # noqa: F821
@@ -1686,7 +1719,7 @@ async def dispatcher_remove_keyword():
     return {"status": "ok", "op": "remove_keyword", "agent": agent, "keyword": keyword}
 
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def dispatcher_clear_auto_keywords():
     """Clear all auto (non-manual) keywords from the selected agent."""
     if _is_test_mode():
@@ -1697,7 +1730,7 @@ async def dispatcher_clear_auto_keywords():
     agent = (state.get(KEYWORD_AGENT_SELECT) or "").strip().lower()  # noqa: F821
 
     if not agent or agent == "none":
-        return {"status": "error", "op": "clear_auto", "error": "no_agent"}
+        return _keyword_notice("clear_auto", "no_agent")
 
     try:
         result = pyscript.memory_get(key=f"dispatch_keywords:{agent}")  # noqa: F821
@@ -1707,7 +1740,7 @@ async def dispatcher_clear_auto_keywords():
         resp = {"status": "error"}
 
     if not resp or resp.get("status") != "ok":
-        return {"status": "error", "op": "clear_auto", "error": "no_entry"}
+        return _keyword_notice("clear_auto", "no_entry")
 
     existing = [k.strip() for k in resp.get("value", "").split(",") if k.strip()]
     manual_only = [k for k in existing if k.startswith("!")]

@@ -9,7 +9,7 @@ Fuses calendar events (L3), routine fingerprint durations (L2), and real-time st
 | `pyscript.schedule_bedtime_advisor` | `target_sleep_hours` (float, default 0.0), `prep_buffer_minutes` (int, default 0) | `{status, first_event_tomorrow, is_work_tomorrow, required_wake_time, target_sleep_time, routine_duration_min, target_routine_start, minutes_until_routine, recommendation, confidence, sources, current_zone, relaxed_mode, elapsed_ms}` | Flagship prediction: combines calendar (L3), routine fingerprint duration (L2), and current state (L1) to recommend when to start winding down. |
 | `pyscript.schedule_optimal_timing` | `event_description` (str), `event_time` (str, required), `prep_minutes` (int, default 30), `travel_minutes` (int, default 0) | `{status, event, event_time, leave_by, start_prep, reminder_time, prep_minutes, travel_minutes}` | General-purpose: given a target event, work backwards using prep and travel time to suggest when to start preparing. |
 
-Both services use `supports_response="only"`.
+Both services use `supports_response="optional"` (since v1.1.14, so the AI dashboard buttons can call them; callers that ask for a response still get it).
 
 ## Triggers
 

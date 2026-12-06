@@ -30,6 +30,13 @@ from shared_utils import build_result_entity_name, load_entity_config
 # Duck group + announcement players + satellites + vsync zones configured
 # in entity_config.yaml. Crash recovery via JSON snapshot file.
 # Watchdog force-restores stale sessions.
+#
+# Updated 2026-12-06 (v1.1.14): duck_manager_force_restore and
+#   duck_manager_status are supports_response="optional", so the AI
+#   dashboard buttons can call them (a button can't ask for a response).
+#   duck_manager_status takes notify=true to post its report as a
+#   persistent notification. Crash recovery now resumes media that ducking
+#   paused (the startup handler declares _was_playing global).
 # =============================================================================
 
 RESULT_ENTITY = "sensor.ai_duck_manager_status"
@@ -1075,7 +1082,7 @@ async def duck_manager_restore(session_id: str = "",
     }
 
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def duck_manager_force_restore():
     """
     yaml
@@ -1095,12 +1102,57 @@ async def duck_manager_force_restore():
     return {"status": "ok", "op": "duck_manager_force_restore"}
 
 
-@service(supports_response="only")  # noqa: F821
-async def duck_manager_status():
+def _format_duck_report(report) -> str:
+    """Markdown body of the duck manager status notification."""
+    # A blank line before each section, so the headers never run together.
+    lines = [
+        f"**Ducking flag:** {report.get('ducking_flag', 'unknown')}",
+        "",
+        f"**Active sessions:** {report.get('active_sessions', 0)}",
+    ]
+    sessions = report.get("sessions") or {}
+    for sid in sorted(sessions):
+        s = sessions[sid]
+        detail = f", {s.get('detail')}" if s.get("detail") else ""
+        lines.append(f"- `{sid}`: {s.get('source', '?')}{detail}, {s.get('age_s', 0)} s old")
+    lines.append("")
+    lines.append(f"**Volume snapshot:** {report.get('snapshot_entries', 0)} entries")
+    snapshot = report.get("snapshot") or {}
+    for entity in sorted(snapshot):
+        lines.append(f"- `{entity}` → {snapshot[entity]}")
+    lines.append("")
+    event = report.get("last_duck_event") or {}
+    if event:
+        text = f"**Last duck:** {event.get('source', '?')}"
+        if event.get("detail"):
+            text += f" ({event.get('detail')})"
+        text += f", at {event.get('duck_time_iso') or '?'}"
+        if event.get("restore_time_iso"):
+            text += f", restored {event.get('restore_time_iso')} after {event.get('duration_s', 0)} s"
+        else:
+            text += ", not restored yet"
+        lines.append(text)
+    else:
+        lines.append("**Last duck:** none since startup")
+    return "\n".join(lines)
+
+
+@service(supports_response="optional")  # noqa: F821
+async def duck_manager_status(notify: bool = False):
     """
     yaml
     name: Duck Manager Status
-    description: Debug — active sessions, snapshot, and flag state.
+    description: >-
+      Debug — active sessions, snapshot, and flag state. With notify on,
+      the report is also posted as a persistent notification, for callers
+      that can't receive a response (the AI dashboard button).
+    fields:
+      notify:
+        name: Notify
+        description: "Also post the report as a persistent notification (the dashboard button sets this)"
+        default: false
+        selector:
+          boolean: {}
     """
     if _is_test_mode():
         log.info("duck_manager [TEST]: would return status info")  # noqa: F821
@@ -1115,7 +1167,7 @@ async def duck_manager_status():
     except Exception:
         pass
 
-    return {
+    report = {
         "status": "ok",
         "op": "duck_manager_status",
         "active_sessions": len(sessions_copy),
@@ -1132,6 +1184,17 @@ async def duck_manager_status():
         "ducking_flag": flag,
         "last_duck_event": dict(_last_duck_event) if _last_duck_event else {},
     }
+    if notify:
+        try:
+            await service.call(  # noqa: F821
+                "persistent_notification", "create",
+                title="Duck manager status",
+                message=_format_duck_report(report),
+                notification_id="duck_manager_status",
+            )
+        except Exception as exc:
+            log.warning(f"duck_manager: status notification failed: {exc}")  # noqa: F821
+    return report
 
 
 # ── I-22: User Adjustment Marker ──────────────────────────────────────────────
@@ -1311,7 +1374,9 @@ async def _duck_watchdog():
 @time_trigger("startup")  # noqa: F821
 async def _duck_manager_startup():
     """Initialize duck manager. Crash recovery from snapshot file."""
-    global _volume_snapshot
+    # _was_playing must be global too: assigned as a local, the paused players
+    # it lists were never resumed by _restore_and_verify (fixed v1.1.14).
+    global _volume_snapshot, _was_playing
 
     _ensure_result_entity_name(force=True)
 

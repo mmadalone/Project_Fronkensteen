@@ -46,6 +46,11 @@ from shared_utils import build_result_entity_name, get_person_slugs, load_entity
 #   - packages/ai_context_hot.yaml (interview mode injection)
 #
 # Deployed: 2026-03-11
+# Updated: 2026-12-06 (v1.1.14) — user_interview_import and
+#   user_interview_exchanges are supports_response="optional", so the AI
+#   dashboard buttons can call them (a button can't ask for a response).
+#   user_interview_exchanges takes notify=true to post the list as a
+#   persistent notification.
 # =============================================================================
 
 RESULT_ENTITY = "sensor.ai_user_interview_status"
@@ -791,14 +796,60 @@ async def user_interview_preseed(user: str = ""):
     }
 
 
-@service(supports_response="only")  # noqa: F821
-async def user_interview_exchanges(user: str = "", limit: int = 20):
+def _format_exchanges_md(entries, user: str):
+    """Markdown list of a user's interview exchanges, for the notification.
+
+    memory_search is fuzzy and appends related entries, so its results also
+    hold rows that are not exchange logs (summaries, preferences, counters).
+    Only this user's exchange-log keys are listed; memory.py stores
+    interview_exchange:<user>:<ts> as interview_exchange_<user>_<ts>.
+    Each value is the JSON user_interview_save logs (category, key, value,
+    target, timestamp). Newest first. Returns (markdown, count).
+    """
+    prefix = f"interview_exchange_{user}_"
+    rows = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if not str(entry.get("key", "")).replace(":", "_").startswith(prefix):
+            continue
+        raw = entry.get("value", "")
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            data = None
+        if not isinstance(data, dict):
+            rows.append((0, f"- {str(raw)[:200]}"))
+            continue
+        try:
+            ts_num = int(data.get("timestamp") or 0)
+        except Exception:
+            ts_num = 0
+        when = datetime.fromtimestamp(ts_num).strftime("%Y-%m-%d %H:%M") if ts_num else "?"
+        rows.append((
+            ts_num,
+            f"- **{when}** · {data.get('category', '?')} / {data.get('key', '?')}"
+            f" → {data.get('value', '')} _({data.get('target', '?')})_",
+        ))
+    if not rows:
+        return "_No interview exchanges in the last 30 days (they expire after 30)._", 0
+    out = []
+    for item in sorted(rows, reverse=True):
+        out.append(item[1])
+    return "\n".join(out), len(rows)
+
+
+@service(supports_response="optional")  # noqa: F821
+async def user_interview_exchanges(user: str = "", limit: int = 20, notify: bool = False):
     """
     yaml
     name: User Interview Exchanges
     description: >-
       Return recent interview exchange logs for a user. Each exchange
       records a preference save: category, key, value, and target.
+      With notify on, the list is also posted as a persistent
+      notification, for callers that can't receive a response
+      (the AI dashboard button).
     fields:
       user:
         name: User
@@ -814,6 +865,12 @@ async def user_interview_exchanges(user: str = "", limit: int = 20):
           number:
             min: 1
             max: 100
+      notify:
+        name: Notify
+        description: "Also post the list as a persistent notification (the dashboard button sets this)"
+        default: false
+        selector:
+          boolean: {}
     """
     if not user:
         user = _get_first_person()
@@ -824,6 +881,19 @@ async def user_interview_exchanges(user: str = "", limit: int = 20):
     resp = await result
     entries = resp if isinstance(resp, list) else resp.get("results", [])
     _set_result("idle", op="exchanges", user=user_lower, count=len(entries))
+    if notify:
+        # Persistent notifications are not recorded, so the exchange text
+        # stays out of HA's history database (a sensor attribute would not).
+        try:
+            md, shown = _format_exchanges_md(entries, user_lower)
+            await service.call(  # noqa: F821
+                "persistent_notification", "create",
+                title=f"Interview exchanges: {user_lower} ({shown})",
+                message=md,
+                notification_id="user_interview_exchanges",
+            )
+        except Exception as exc:
+            log.warning(f"user_interview: exchanges notification failed: {exc}")  # noqa: F821
     return {"status": "ok", "user": user_lower, "count": len(entries), "exchanges": entries}
 
 
@@ -886,7 +956,7 @@ async def user_interview_auto_import():
     return {"imported": imported, "skipped": skipped}
 
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def user_interview_import(file: str = ""):
     """
     yaml

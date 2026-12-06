@@ -852,9 +852,13 @@ async def email_inbox_query(
     # single email verb. The underlying service is untouched, and current_count
     # is passed straight through: email_promote uses it to detect AP-82 tool
     # pretense (an agent "clearing" a counter it never actually read).
+    # return_response=True is required since v1.1.14: email_clear_count is
+    # supports_response="optional" now, and pyscript only adds it on its own
+    # for "only" services. Without it the call would not wait and resp would
+    # be None, so count_before would always read 0 (AP-92).
     if mode == "clear":
         try:
-            call = pyscript.email_clear_count(current_count=current_count)  # noqa: F821
+            call = pyscript.email_clear_count(current_count=current_count, return_response=True)  # noqa: F821
             resp = await call
         except Exception:
             _set_result("error", op="clear", error="clear failed")

@@ -698,7 +698,7 @@ async def _update_helpers(result: dict, test_mode: bool) -> None:
 
 # ── Services ─────────────────────────────────────────────────────────────────
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def schedule_bedtime_advisor(
     target_sleep_hours: float = 0.0,
     prep_buffer_minutes: int = 0,
@@ -866,7 +866,7 @@ async def schedule_bedtime_advisor(
     return result
 
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def schedule_optimal_timing(
     event_description: str = "",
     event_time: str = "",

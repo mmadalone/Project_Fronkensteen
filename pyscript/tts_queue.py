@@ -2064,7 +2064,7 @@ async def tts_queue_speak(
 
 # ── I-38: Queue Clear / Stop Services ─────────────────────────────────────────
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def tts_queue_clear(target: str = ""):
     """
     yaml
@@ -2102,7 +2102,7 @@ async def tts_queue_clear(target: str = ""):
     return {"status": "ok", "op": "tts_queue_clear", "cleared": count}
 
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def tts_queue_stop(target: str = ""):
     """
     yaml

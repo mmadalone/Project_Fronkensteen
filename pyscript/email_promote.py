@@ -909,7 +909,7 @@ async def email_promote_process(
     return process_result
 
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def email_clear_count(current_count: int = -1):
     """
     yaml

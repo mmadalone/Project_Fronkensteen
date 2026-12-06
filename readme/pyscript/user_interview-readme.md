@@ -15,9 +15,9 @@ Provides services for agent-driven conversational onboarding -- LLM agents call 
 | `pyscript.user_interview_import` | `file` (str, required) | `{status, user, file, saved, skipped, errors, elapsed_ms}` | Import interview answers from a YAML file in `/config/interview/`. Batch-optimized: direct L1/auto-detect/L2 routing, single progress write, single sensor refresh. |
 | `pyscript.user_interview_auto_import` | *(none)* | `{imported: [filenames], skipped: [filenames]}` | Scan `/config/interview/` for `interview_*.yaml` files and import any matching a configured `person.*` entity. Called on HA startup by the blueprint. |
 | `pyscript.user_interview_refresh_preferences` | `user` (str, default active user) | `{status, user}` | Rebuild `sensor.ai_preferences_context` from auto-discovered helpers. Called automatically after save/import, or manually. |
-| `pyscript.user_interview_exchanges` | `user` (str, default "miquel"), `limit` (int, default 20) | `{status, user, count, exchanges: [...]}` | Return recent interview exchange logs from L2 memory. |
+| `pyscript.user_interview_exchanges` | `user` (str, default "miquel"), `limit` (int, default 20), `notify` (bool, default false) | `{status, user, count, exchanges: [...]}` | Return recent interview exchange logs from L2 memory. With `notify: true`, also posts the user's exchange logs as a persistent notification (the dashboard button sets it). |
 
-`user_interview_save`, `_status`, `_reset`, `_preseed`, `_import`, `_exchanges` use `supports_response="only"`. `_auto_import` and `_refresh_preferences` use `supports_response="optional"`.
+`user_interview_save`, `_status`, `_reset`, `_preseed` use `supports_response="only"`. `_import`, `_exchanges`, `_auto_import` and `_refresh_preferences` use `supports_response="optional"` (`_import` and `_exchanges` since v1.1.14, so the AI dashboard buttons can call them).
 
 ## Triggers
 

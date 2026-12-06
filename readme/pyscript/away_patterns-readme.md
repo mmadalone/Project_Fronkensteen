@@ -6,9 +6,9 @@ I-40 of the Voice Context Architecture. Queries the HA recorder database for his
 
 | Service | Parameters | Returns | Description |
 |---------|-----------|---------|-------------|
-| `pyscript.away_extract_cycles` | `lookback_days` | `{status, op, cycles_found, patterns_stored, elapsed_ms}` | Extract departure/arrival cycles from the HA recorder SQLite database. Builds frequency tables for departure times, durations, and return times. Stores results in L2 memory. `supports_response="only"` |
+| `pyscript.away_extract_cycles` | `lookback_days` | `{status, op, cycles_found, patterns_stored, elapsed_ms}` | Extract departure/arrival cycles from the HA recorder SQLite database. Builds frequency tables for departure times, durations, and return times. Stores results in L2 memory. Skipped while another extract or a rebuild runs. `supports_response="optional"` |
 | `pyscript.away_predict_return` | `person` | `{status, op, predictions, elapsed_ms}` | Given current away state, predict return time and confidence for absent person(s). Uses frequency tables from L2, current time-of-day, and day-of-week weighting. `supports_response="only"` |
-| `pyscript.away_rebuild_patterns` | _(none)_ | `{status, op, elapsed_ms}` | Full rebuild: delete old away patterns from L2, re-extract from recorder, re-store. Used for recovery or after recorder data changes. `supports_response="only"` |
+| `pyscript.away_rebuild_patterns` | _(none)_ | `{status, op, elapsed_ms}` | Full rebuild: delete old away patterns from L2, re-extract from recorder, re-store. Used for recovery or after recorder data changes. Skipped while an extract runs. `supports_response="optional"` |
 
 ## Triggers
 

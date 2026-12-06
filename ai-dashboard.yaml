@@ -637,7 +637,9 @@ views:
         | Predicted Next Zone | {{ states(''sensor.ai_predicted_next_zone'') }} |
 
         | Bedtime Recommendation | {{ state_attr(''sensor.ai_predictive_schedule_status'',
-        ''bedtime_recommendation'') | default(''none'') }} |'
+        ''bedtime_recommendation'') | default(''none'') }} |
+
+        {% if state_attr(''sensor.ai_predictive_schedule_status'', ''op'') == ''optimal_timing'' %}| Last Timing Check | {{ state_attr(''sensor.ai_predictive_schedule_status'', ''event'') }} at {{ state_attr(''sensor.ai_predictive_schedule_status'', ''event_time'') }}, leave by {{ state_attr(''sensor.ai_predictive_schedule_status'', ''leave_by'') }} |{% endif %}'
     - type: horizontal-stack
       cards:
       - type: button
@@ -653,7 +655,7 @@ views:
         tap_action:
           action: perform-action
           perform_action: pyscript.schedule_optimal_timing
-          perform_action_data:
+          data:
             event_description: dentist appointment
             event_time: '13:00'
             prep_minutes: 30
@@ -938,7 +940,10 @@ views:
           perform_action: pyscript.dispatcher_clear_auto_keywords
     - type: markdown
       title: Current Keywords
-      content: '{% if state_attr(''sensor.ai_keyword_display'', ''keywords_md'') %}
+      content: '{% if state_attr(''sensor.ai_keyword_display'', ''notice'') %}**⚠ {{ state_attr(''sensor.ai_keyword_display'', ''notice'') }}**
+
+
+        {% endif %}{% if state_attr(''sensor.ai_keyword_display'', ''keywords_md'') %}
 
         {{ state_attr(''sensor.ai_keyword_display'', ''keywords_md'') }}
 
@@ -1165,6 +1170,8 @@ views:
         tap_action:
           action: perform-action
           perform_action: pyscript.duck_manager_status
+          data:
+            notify: true
   - type: vertical-stack
     cards:
     - type: markdown
@@ -1258,6 +1265,8 @@ views:
         name: Blocked Senders
       - entity: input_text.ai_email_blocked_keywords
         name: Blocked Keywords
+      - entity: sensor.ai_email_priority_count
+        name: Priority Count
     - type: horizontal-stack
       cards:
       - type: button
@@ -1563,6 +1572,8 @@ views:
         name: Away Duration
       - entity: sensor.ai_away_prediction_accuracy
         name: Prediction Accuracy
+      - entity: sensor.ai_away_pattern_status
+        name: Pattern Status
     - type: horizontal-stack
       cards:
       - type: button
@@ -1769,6 +1780,7 @@ views:
           data:
             user: miquel
             limit: 20
+            notify: true
         icon: mdi:text-box-search
   - type: vertical-stack
     cards:

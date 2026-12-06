@@ -11,10 +11,10 @@ The Agent Dispatcher is DC-7 of the Voice Context Architecture. It discovers ava
 | `pyscript.dispatcher_resolve_engine` | `pipeline_name` | `{engine, tts_voice, tts_engine}` | Resolve a pipeline display name to its `conversation_engine` entity ID and TTS config. Used by voice_handoff and other callers that need to map a friendly name to an entity. `supports_response="optional"` |
 | `pyscript.dispatcher_get_satellite_maps` | _(none)_ | `{satellite_select_map, satellite_speaker_map}` | Return satellite device maps from dispatcher cache. Used by voice_handoff and voice_session to avoid duplicating entity registry discovery. `supports_response="only"` |
 | `pyscript.update_last_interaction` | `agent_name`, `agent_entity`, `topic`, `handoff_reason`, `handoff_source` | _(none)_ | Bridge service: updates `sensor.ai_last_interaction`. Only non-empty fields are applied; others are preserved. `@service` (no response) |
-| `pyscript.dispatcher_load_keywords` | _(none)_ | `{status, agent, count}` | Load topic-affinity keywords for the selected agent from L2 memory. Reads agent from `input_select.ai_keyword_agent_select`. Dashboard service. `supports_response="only"` |
-| `pyscript.dispatcher_add_keyword` | _(none)_ | `{status, agent, keyword}` | Add a keyword to the selected agent's routing keywords in L2 memory. Reads from dashboard helpers. `supports_response="only"` |
-| `pyscript.dispatcher_remove_keyword` | _(none)_ | `{status, agent, keyword}` | Remove a keyword from the selected agent's routing keywords in L2 memory. `supports_response="only"` |
-| `pyscript.dispatcher_clear_auto_keywords` | _(none)_ | `{status, agent, cleared}` | Clear all auto-generated (non-manual) keywords from the selected agent. `supports_response="only"` |
+| `pyscript.dispatcher_load_keywords` | _(none)_ | `{status, agent, count}` | Load topic-affinity keywords for the selected agent from L2 memory. Reads agent from `input_select.ai_keyword_agent_select`. Dashboard service. A load clears any error notice. `supports_response="optional"` |
+| `pyscript.dispatcher_add_keyword` | _(none)_ | `{status, agent, keyword}` | Add a keyword to the selected agent's routing keywords in L2 memory. Reads from dashboard helpers. Errors show as a notice on `sensor.ai_keyword_display`. `supports_response="optional"` |
+| `pyscript.dispatcher_remove_keyword` | _(none)_ | `{status, agent, keyword}` | Remove a keyword from the selected agent's routing keywords in L2 memory. Errors show as a notice on `sensor.ai_keyword_display`. `supports_response="optional"` |
+| `pyscript.dispatcher_clear_auto_keywords` | _(none)_ | `{status, agent, cleared}` | Clear all auto-generated (non-manual) keywords from the selected agent. Errors show as a notice on `sensor.ai_keyword_display`. `supports_response="optional"` |
 
 ## Triggers
 

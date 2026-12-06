@@ -287,7 +287,7 @@ def _format_report(result, report_type="weekly"):
 # Service — Manual Trigger
 # =============================================================================
 
-@service(supports_response="only")  # noqa: F821
+@service(supports_response="optional")  # noqa: F821
 async def entropy_correlation_report(lookback_days=7):
     """Run entropy-MAE correlation analysis and deliver report.
 

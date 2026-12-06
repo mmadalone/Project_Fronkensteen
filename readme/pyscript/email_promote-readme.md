@@ -7,7 +7,7 @@ Task 18b of the Voice Context Architecture. Filters incoming IMAP emails and pro
 | Service | Parameters | Returns | Description |
 |---------|-----------|---------|-------------|
 | `pyscript.email_promote_process` | `sender`, `subject`, `suppress_tts` | `{status, op, promoted, filter_result, reason, sender, subject, l2_key, count, tts_announced, llm_used, elapsed_ms, test_mode}` | Process an incoming email through the priority filter. Checks sender against known contacts, subject against keywords. Priority emails are written to L2. Urgent emails also get TTS via `dedup_announce`. `supports_response="only"` |
-| `pyscript.email_clear_count` | _(none)_ | `{status, op, count, elapsed_ms}` | Reset priority email counter to zero. Also clears the rolling count in L2 memory. `supports_response="only"` |
+| `pyscript.email_clear_count` | _(none)_ | `{status, op, count, elapsed_ms}` | Reset priority email counter to zero. Also clears the rolling count in L2 memory. Pyscript callers that read the result must pass `return_response=True` (AP-92); `email_reader` does. `supports_response="optional"` |
 
 ## Triggers
 
