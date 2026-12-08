@@ -8,9 +8,9 @@ blueprint:
     # Play radio where you are — one voice command, any Echo
 
     Say a single phrase to **any** Alexa device in your home. Home Assistant
-    determines which room you're in using presence sensors and plays the
-    configured radio station (or other media) on that room's Music Assistant
-    speaker.
+    plays the configured radio station (or other media) on the Music
+    Assistant speaker in the room of the Echo you spoke to, or in the room
+    where presence sensors detect you.
 
     ### How it works
 
@@ -24,10 +24,14 @@ blueprint:
     This automation fires
             │
             ▼
-    Checks presence sensors in priority order
+    Which Echo did you speak to? (Alexa Media Player's last_called,
+    from the last ~6 s; waits briefly for it if needed)
             │
             ▼
-    First room with presence → play on that room's MA speaker
+    Its speaker: Alexa device map → same HA area (optional)
+            │  none found
+            ▼
+    Presence sensors in priority order → fallback speaker
     ```
 
     ### Setup
@@ -70,6 +74,7 @@ blueprint:
     zones (e.g. kitchen → workshop speaker).
 
     ### Recent changes
+    - **v7:** Echo-room routing — optional `echo_area_routing` plays on the speaker in the same HA area as the Echo you spoke to (the Alexa device map still overrides it). `last_called` is used only for a request made within ~6 s before the trigger (the newest wins), and the automation waits up to `echo_wait_seconds` for Alexa Media to report it (it used to read it at trigger time, so it could pick the previous Echo or one from hours ago)
     - **v6:** Added post-play verification with logbook warning on failure, explicit defaults on all optional entity inputs (AP-17, AP-44)
     - **v5:** Added optional Follow-Me interlock — disables Follow-Me during room detection, re-enables after playback starts so radio follows the user
     - **v4:** Folded trigger_entity into Stage 1, de-duplicated zone slot descriptions
@@ -149,10 +154,12 @@ blueprint:
         alexa_device_map:
           name: Alexa device → player map (optional)
           description: >
-            Maps Alexa media_player entities to target players. When one of
-            these devices has last_called=true, its mapped player takes
-            priority over presence detection — so radio plays where it was
-            requested, not just where presence is detected.
+            Maps Alexa media_player entities (Alexa Media Player
+            integration) to target players. When the Echo you spoke to is
+            in this map, its mapped player takes priority over presence
+            detection — so radio plays where it was requested. Overrides
+            the area match below (use it for an Echo with no area, or a
+            room without a speaker).
 
 
             Format: comma-separated alexa_entity=player_entity pairs.
@@ -161,11 +168,44 @@ blueprint:
             media_player.echo_pop=media_player.workshop_ma
 
 
-            Leave empty to skip Alexa-based routing (presence-only).
+            Leave empty (and the area match off) to skip Alexa-based
+            routing (presence-only).
           default: ""
           selector:
             text:
               multiline: true
+
+        echo_area_routing:
+          name: Play in the room of the Echo you spoke to (by area)
+          description: >
+            When on, the radio plays on the speaker that shares a Home
+            Assistant area with the Echo you spoke to (Alexa Media Player's
+            last_called). The speaker must be one of the players configured
+            here (or the fallback player). The Alexa device map above
+            overrides this. Echoes and speakers need their area set in
+            Home Assistant.
+          default: false
+          selector:
+            boolean: {}
+
+        echo_wait_seconds:
+          name: Wait for the Echo to be known (seconds)
+          description: >
+            Alexa Media Player reports which Echo you spoke to a few
+            seconds after you speak, sometimes after the routine has
+            already started this automation. If it hasn't reported yet,
+            wait up to this long for it before falling back to presence.
+            Only a request made within about 6 seconds before this
+            automation started counts (the newest wins). 0 = don't wait.
+            Only used when the map is set or the area match is on.
+          default: 8
+          selector:
+            number:
+              min: 0
+              max: 15
+              step: 1
+              unit_of_measurement: s
+              mode: slider
 
         fallback_player:
           name: Fallback player (optional)
@@ -747,8 +787,15 @@ variables:
   presence_list: "{{ primary_sensors + extra_pairs.sensors }}"
   player_list: "{{ primary_players + extra_pairs.players }}"
 
-  # Alexa last_called override
+  # Echo-room routing (v7): which Echo was spoken to is worked out in the
+  # actions, after waiting for Alexa Media if needed.
   alexa_device_map: !input alexa_device_map
+  echo_area_flag: !input echo_area_routing
+  echo_wait_s: !input echo_wait_seconds
+  _trigger_ts: "{{ now().timestamp() }}"
+  _echo_routing_on: >-
+    {{ (alexa_device_map | default('', true) | string | trim | length > 0)
+       or (echo_area_flag | bool(false)) }}
 
   # Other inputs
   fallback_player_entity: !input fallback_player
@@ -795,44 +842,17 @@ variables:
     {% endfor %}
     {{ ns.idx }}
 
-  # Check which Alexa device was last called for room override
-  alexa_override_player: >
-    {% set map_raw = alexa_device_map | default('') %}
-    {% if map_raw | trim | length == 0 %}{{ '' }}
+  # Presence → fallback. The Echo's room, when known, takes priority: that is
+  # worked out in the actions (target_player / other_players are set there).
+  presence_player: >
+    {% set idx = detected_index | int(-1) %}
+    {% if idx >= 0 and idx < player_list | length %}
+      {{ player_list[idx] }}
+    {% elif fallback_player_entity %}
+      {{ fallback_player_entity }}
     {% else %}
-      {% set ns = namespace(player='') %}
-      {% for pair in map_raw.split(',') %}
-        {% set parts = pair.split('=') %}
-        {% if parts | length == 2 %}
-          {% set alexa_eid = parts[0] | trim %}
-          {% set target = parts[1] | trim %}
-          {% if state_attr(alexa_eid, 'last_called') == true and ns.player == '' %}
-            {% set ns.player = target %}
-          {% endif %}
-        {% endif %}
-      {% endfor %}
-      {{ ns.player }}
+      {{ '' }}
     {% endif %}
-
-  # Resolve target player: Alexa override → presence → fallback
-  target_player: >
-    {% set alexa_p = alexa_override_player | trim %}
-    {% if alexa_p | length > 0 %}
-      {{ alexa_p }}
-    {% else %}
-      {% set idx = detected_index | int(-1) %}
-      {% if idx >= 0 and idx < player_list | length %}
-        {{ player_list[idx] }}
-      {% elif fallback_player_entity %}
-        {{ fallback_player_entity }}
-      {% else %}
-        {{ '' }}
-      {% endif %}
-    {% endif %}
-
-  # All other UNIQUE players (for optional stop — deduplicated)
-  other_players: >
-    {{ player_list | unique | reject('eq', target_player) | list }}
 
 # =============================================================================
 # ACTIONS
@@ -875,6 +895,85 @@ actions:
       {% else %}
         {{ states(voice_guard_entity) | default('off') != 'on' }}
       {% endif %}
+
+  # 2b) Echo-room routing (v7). Which Echo was spoken to: Alexa Media's
+  #     last_called, accepted only for a request made within ~6 s before the
+  #     trigger (newest wins). If it hasn't reported yet (it debounces ~3.5 s
+  #     and retries routine history every ~4 s), wait until it does.
+  - alias: "Echo routing · which Echo was spoken to (if already known)"
+    variables:
+      _echo: >-
+        {%- set cutoff = (_trigger_ts | float(0) - 6) * 1000 -%}
+        {%- set ns = namespace(e='', ts=0) -%}
+        {%- if _echo_routing_on -%}
+          {%- for s in states.media_player | selectattr('attributes.last_called', 'eq', true) -%}
+            {%- set t = s.attributes.last_called_timestamp | float(0) -%}
+            {%- if t >= cutoff and t > ns.ts -%}
+              {%- set ns.e = s.entity_id -%}
+              {%- set ns.ts = t -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {{ ns.e }}
+
+  - alias: "Echo routing · wait for Alexa Media to report the Echo"
+    if:
+      - condition: template
+        value_template: >-
+          {{ _echo_routing_on and _echo == '' and (echo_wait_s | float(0)) > 0 }}
+    then:
+      - alias: "Wait until a request from the last ~6 s shows up in last_called"
+        wait_template: >-
+          {%- set cutoff = (_trigger_ts | float(0) - 6) * 1000 -%}
+          {{ states.media_player | selectattr('attributes.last_called', 'eq', true)
+             | map(attribute='attributes.last_called_timestamp') | map('float', 0)
+             | select('ge', cutoff) | list | count > 0 }}
+        timeout: "{{ echo_wait_s | float(0) }}"
+        continue_on_timeout: true
+
+  - alias: "Echo routing · resolve the Echo's speaker and the target"
+    variables:
+      _echo: >-
+        {%- set cutoff = (_trigger_ts | float(0) - 6) * 1000 -%}
+        {%- set ns = namespace(e='', ts=0) -%}
+        {%- if _echo_routing_on -%}
+          {%- for s in states.media_player | selectattr('attributes.last_called', 'eq', true) -%}
+            {%- set t = s.attributes.last_called_timestamp | float(0) -%}
+            {%- if t >= cutoff and t > ns.ts -%}
+              {%- set ns.e = s.entity_id -%}
+              {%- set ns.ts = t -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {{ ns.e }}
+      # Map entry first, then (if enabled) a configured player in the Echo's area
+      _echo_player: >-
+        {%- set ns = namespace(p='') -%}
+        {%- if _echo != '' -%}
+          {%- for pair in (alexa_device_map | default('', true) | string).split(',') -%}
+            {%- set parts = pair.split('=') -%}
+            {%- if ns.p == '' and parts | length == 2 and parts[0] | trim == _echo -%}
+              {%- set ns.p = parts[1] | trim -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- if ns.p == '' and (echo_area_flag | bool(false)) -%}
+            {%- set a = area_id(_echo) -%}
+            {%- if a -%}
+              {%- for p in (player_list + [fallback_player_entity | default('', true)]) | reject('eq', '') | unique -%}
+                {%- if ns.p == '' and area_id(p) == a -%}
+                  {%- set ns.p = p -%}
+                {%- endif -%}
+              {%- endfor -%}
+            {%- endif -%}
+          {%- endif -%}
+        {%- endif -%}
+        {{ ns.p }}
+      # Resolve target player: the Echo's room → presence → fallback
+      target_player: >-
+        {{ _echo_player if _echo_player | trim != '' else presence_player | trim }}
+      # All other UNIQUE players (for optional stop — deduplicated)
+      other_players: >-
+        {{ player_list | unique | reject('eq', target_player) | list }}
 
   # 3) Bail out if no target player could be determined
   - condition: template

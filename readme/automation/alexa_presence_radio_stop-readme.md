@@ -2,7 +2,7 @@
 
 ![header](https://raw.githubusercontent.com/mmadalone/Project_Fronkensteen/main/images/header/alexa_presence_radio_stop-header.jpeg)
 
-Say "stop the music" (or any phrase you configure) to any Alexa device in your home. Home Assistant stops all configured Music Assistant players, or -- with presence-aware mode enabled -- only the player in the room where you currently have presence. Companion blueprint to the Alexa Presence-Aware Radio blueprint for a complete voice-controlled radio system.
+Say "stop the music" (or any phrase you configure) to any Alexa device in your home. Home Assistant stops all configured Music Assistant players, or -- with presence-aware mode enabled -- only the player in the room where you currently have presence. With Echo-room routing (v7) it stops only the player in the room of the Echo you spoke to, when that player is playing. Companion blueprint to the Alexa Presence-Aware Radio blueprint for a complete voice-controlled radio system.
 
 ## How It Works
 
@@ -22,6 +22,14 @@ Say "stop the music" (or any phrase you configure) to any Alexa device in your h
 │  Auto-reset trigger boolean              │
 │  (runs FIRST -- next command always      │
 │   works even if stop fails)              │
+└──────────────────┬───────────────────────┘
+                   │
+┌──────────────────────────────────────────┐
+│  Optional Echo-room check (v7):          │
+│  Echo you spoke to (last_called, ~6 s)   │
+│  -> its player (map, then HA area)       │
+│  Playing/buffering -> stop ONLY that one │
+│  Otherwise -> continue below             │
 └──────────────────┬───────────────────────┘
                    │
           ┌────────┴────────┐
@@ -48,6 +56,7 @@ Say "stop the music" (or any phrase you configure) to any Alexa device in your h
 - Optional reset of companion radio dispatch booleans
 - Presence-aware stop uses 1:1 sensor-to-player mapping
 - Falls back to stopping all players if no presence detected in presence mode
+- Echo-room stop (v7): stops only the player in the room of the Echo you spoke to, when it is playing or buffering
 
 ## Prerequisites
 
@@ -56,6 +65,7 @@ Say "stop the music" (or any phrase you configure) to any Alexa device in your h
 - An `input_boolean` helper exposed to Alexa via HA Cloud
 - An Alexa Routine that turns the boolean ON on voice command
 - (Optional) Presence sensors for room-aware stop mode
+- (Optional) For Echo-room stop: the Alexa Media Player custom integration (HACS), which provides `last_called`; for the area match, areas set in Home Assistant on the Echoes and on the players. Without Alexa Media the wait times out and the stop works as configured.
 
 ## Installation
 
@@ -89,6 +99,9 @@ Say "stop the music" (or any phrase you configure) to any Alexa device in your h
 |-------|---------|-------------|
 | Presence-aware stop | `false` | Only stop the player in the room where presence is detected. |
 | Presence sensors | `[]` | Binary sensors mapped 1:1 with the players list (same order). |
+| Alexa device map | _(empty)_ | Comma-separated `alexa_entity=player_entity` pairs (e.g. `media_player.kitchen_echo=media_player.kitchen_ma`). When the Echo you spoke to is in the map and its player is playing, only that player is stopped. Overrides the area match. |
+| Stop in the room of the Echo you spoke to (by area) | `false` | When on, only the player that shares a Home Assistant area with the Echo you spoke to is stopped, if it is playing. If it isn't playing (the music moved to another room), the stop works as configured above. The player must be in the players list. |
+| Wait for the Echo to be known (seconds) | `7` (0-15) | How long to wait for Alexa Media Player to report which Echo you spoke to. 0 = don't wait. Only used when the map is set or the area match is on. |
 
 </details>
 
@@ -110,10 +123,14 @@ Say "stop the music" (or any phrase you configure) to any Alexa device in your h
 - The auto-reset runs first so the next command works even if the stop action fails
 - In presence-aware mode, if no presence is detected, falls back to stopping all configured players
 - All stop/pause actions use `continue_on_error: true` for resilience
-- A `debug_summary` trace variable captures mode, target count, pause flag, and reset flag for troubleshooting
+- A `debug_summary` trace variable captures mode, Echo (`echo=`), Echo player (`echo_player=`), target count, pause flag, and reset flag for troubleshooting
+- Echo-room stop only runs when the Alexa device map is set or the area match is on; otherwise nothing waits and behaviour is unchanged
+- The Echo you spoke to comes from Alexa Media Player's `last_called`, and only a request made within about 6 seconds before the trigger counts; if two Echoes qualify, the newest wins. If none is known yet, the automation waits up to `echo_wait_seconds` until one shows up, then stops as configured
+- The Echo's player is found via the device map first, then (if the area match is on) the first player in `players_to_stop` in the same HA area. If it is playing or buffering, only it is stopped; otherwise the stop works as before (presence-aware or all), so a stop still works when the music moved to another room
 
 ## Changelog
 
+- **v7:** Echo-room stop -- new inputs `alexa_device_map`, `echo_area_routing` (default off) and `echo_wait_seconds` (default 7). Stops only the player in the room of the Echo you spoke to when it is playing or buffering; otherwise the previous behaviour. `debug_summary` now includes `echo=` and `echo_player=`.
 - **v6:** Empty-list guard on stop/pause action (AP-16), folded-string fix on condition template, `default: []` on auto-reset choose, debug_summary trace variable
 - **v5:** Empty player_list guard in stop_targets template (AP-16), folded-string fixes, explicit `default: []`
 - **v4:** Template hardening -- `| int(-1)` guard, trigger `id:`, all inputs in variables, `continue_on_error`

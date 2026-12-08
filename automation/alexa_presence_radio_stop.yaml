@@ -24,6 +24,8 @@ blueprint:
             ▼
     This automation fires
             │
+            ├── Echo-room (optional): the speaker in the room of the Echo
+            │   you spoke to, if it is playing
             ├── Stop all mode:  stops every configured MA player
             └── Presence mode:  checks sensors → stops only that room's player
             │
@@ -57,6 +59,7 @@ blueprint:
     complete voice-controlled radio system.
 
     ### Recent changes
+    - **v7:** Echo-room stop — optional Alexa device map and `echo_area_routing`: stop only the speaker in the room of the Echo you spoke to (Alexa Media Player's last_called for a request made within ~6 s before the trigger, newest wins, waiting up to `echo_wait_seconds` for it), when that speaker is playing; otherwise the previous behaviour
     - **v6:** Empty-list guard on stop/pause action (AP-16), `>` → `>-` on condition template (§3.7), `default: []` on `players_to_stop`, `debug_summary` trace variable
     - **v5:** Empty player_list guard in stop_targets template (AP-16), `>` → `>-` on variable templates (§3.7), explicit `default: []` on auto-reset choose
     - **v4:** Template hardening & error resilience — `| int(-1)` guard on `detected_index`, trigger `id:`, all inputs in `variables:`, `continue_on_error` on service calls, `===` dividers
@@ -158,6 +161,51 @@ blueprint:
               domain: binary_sensor
               multiple: true
 
+        alexa_device_map:
+          name: Alexa device → player map (optional)
+          description: >
+            Maps Alexa media_player entities (Alexa Media Player
+            integration) to players. When the Echo you spoke to is in this
+            map and its player is playing, only that player is stopped.
+            Overrides the area match below.
+
+
+            Format: comma-separated alexa_entity=player_entity pairs, e.g.
+            media_player.alexa=media_player.living_room_ma
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+        echo_area_routing:
+          name: Stop in the room of the Echo you spoke to (by area)
+          description: >
+            When on, only the player that shares a Home Assistant area with
+            the Echo you spoke to (Alexa Media Player's last_called) is
+            stopped, if it is playing. If it isn't playing (the music moved
+            to another room), the stop works as configured above. The
+            player must be in the players list.
+          default: false
+          selector:
+            boolean: {}
+
+        echo_wait_seconds:
+          name: Wait for the Echo to be known (seconds)
+          description: >
+            If Alexa Media Player hasn't reported which Echo you spoke to
+            yet, wait up to this long for it. Only a request made within
+            about 6 seconds before this automation started counts (the
+            newest wins). 0 = don't wait. Only used when the map is set or
+            the area match is on.
+          default: 7
+          selector:
+            number:
+              min: 0
+              max: 15
+              step: 1
+              unit_of_measurement: s
+              mode: slider
+
     # ===========================================================================
     # ④ BEHAVIOUR
     # ===========================================================================
@@ -229,6 +277,15 @@ variables:
   reset_booleans_flag: !input turn_off_radio_booleans
   radio_booleans_list: !input radio_booleans
 
+  # Echo-room stop (v7): which Echo was spoken to is worked out in the actions
+  alexa_device_map: !input alexa_device_map
+  echo_area_flag: !input echo_area_routing
+  echo_wait_s: !input echo_wait_seconds
+  _trigger_ts: "{{ now().timestamp() }}"
+  _echo_routing_on: >-
+    {{ (alexa_device_map | default('', true) | string | trim | length > 0)
+       or (echo_area_flag | bool(false)) }}
+
   detected_index: >-
     {% set ns = namespace(idx=-1) %}
     {% for sensor in presence_list %}
@@ -272,6 +329,92 @@ actions:
             target:
               entity_id: "{{ trigger_entity }}"
     default: []
+
+  # Echo-room stop (v7). Which Echo was spoken to: Alexa Media's last_called,
+  # accepted only for a request made within ~6 s before the trigger (newest
+  # wins). If it hasn't reported yet, wait until it does. Its player is stopped
+  # alone only when it is playing; otherwise stop_targets stays as computed.
+  - alias: "Echo routing · which Echo was spoken to (if already known)"
+    variables:
+      _echo: >-
+        {%- set cutoff = (_trigger_ts | float(0) - 6) * 1000 -%}
+        {%- set ns = namespace(e='', ts=0) -%}
+        {%- if _echo_routing_on -%}
+          {%- for s in states.media_player | selectattr('attributes.last_called', 'eq', true) -%}
+            {%- set t = s.attributes.last_called_timestamp | float(0) -%}
+            {%- if t >= cutoff and t > ns.ts -%}
+              {%- set ns.e = s.entity_id -%}
+              {%- set ns.ts = t -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {{ ns.e }}
+
+  - alias: "Echo routing · wait for Alexa Media to report the Echo"
+    if:
+      - condition: template
+        value_template: >-
+          {{ _echo_routing_on and _echo == '' and (echo_wait_s | float(0)) > 0 }}
+    then:
+      - alias: "Wait until a request from the last ~6 s shows up in last_called"
+        wait_template: >-
+          {%- set cutoff = (_trigger_ts | float(0) - 6) * 1000 -%}
+          {{ states.media_player | selectattr('attributes.last_called', 'eq', true)
+             | map(attribute='attributes.last_called_timestamp') | map('float', 0)
+             | select('ge', cutoff) | list | count > 0 }}
+        timeout: "{{ echo_wait_s | float(0) }}"
+        continue_on_timeout: true
+
+  - alias: "Echo routing · resolve the Echo's player and the stop targets"
+    variables:
+      _echo: >-
+        {%- set cutoff = (_trigger_ts | float(0) - 6) * 1000 -%}
+        {%- set ns = namespace(e='', ts=0) -%}
+        {%- if _echo_routing_on -%}
+          {%- for s in states.media_player | selectattr('attributes.last_called', 'eq', true) -%}
+            {%- set t = s.attributes.last_called_timestamp | float(0) -%}
+            {%- if t >= cutoff and t > ns.ts -%}
+              {%- set ns.e = s.entity_id -%}
+              {%- set ns.ts = t -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {{ ns.e }}
+      # Map entry first, then (if enabled) a configured player in the Echo's area
+      _echo_player: >-
+        {%- set ns = namespace(p='') -%}
+        {%- if _echo != '' -%}
+          {%- for pair in (alexa_device_map | default('', true) | string).split(',') -%}
+            {%- set parts = pair.split('=') -%}
+            {%- if ns.p == '' and parts | length == 2 and parts[0] | trim == _echo -%}
+              {%- set ns.p = parts[1] | trim -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- if ns.p == '' and (echo_area_flag | bool(false)) -%}
+            {%- set a = area_id(_echo) -%}
+            {%- if a -%}
+              {%- for p in player_list | reject('eq', '') | unique -%}
+                {%- if ns.p == '' and area_id(p) == a -%}
+                  {%- set ns.p = p -%}
+                {%- endif -%}
+              {%- endfor -%}
+            {%- endif -%}
+          {%- endif -%}
+        {%- endif -%}
+        {{ ns.p }}
+      stop_targets: >-
+        {% if _echo_player | trim != '' and states(_echo_player | trim) in ['playing', 'buffering'] %}
+          {{ [_echo_player | trim] }}
+        {% else %}
+          {{ stop_targets }}
+        {% endif %}
+      debug_summary: >-
+        mode={{ 'presence' if presence_aware_flag else 'all' }},
+        echo={{ _echo if _echo != '' else 'unknown' }},
+        echo_player={{ _echo_player if _echo_player != '' else 'none' }},
+        targets={{ stop_targets | length }},
+        pause={{ pause_flag }},
+        reset_booleans={{ reset_booleans_flag }}
 
   - alias: "Stop or pause target players based on user preference"
     condition: template

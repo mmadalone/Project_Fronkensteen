@@ -2,7 +2,7 @@
 
 ![header](https://raw.githubusercontent.com/mmadalone/Project_Fronkensteen/main/images/header/alexa_presence_radio-header.jpeg)
 
-Say a single phrase to any Alexa device in your home. Home Assistant determines which room you are in using presence sensors and plays the configured radio station (or other media) on that room's Music Assistant speaker. One voice command, one Alexa routine, any Echo -- HA handles the room detection. Supports up to 10 additional zone mappings, Follow-Me interlock, and post-play verification.
+Say a single phrase to any Alexa device in your home. Home Assistant plays the configured radio station (or other media) on the Music Assistant speaker in the room of the Echo you spoke to, or in the room where presence sensors detect you. One voice command, one Alexa routine, any Echo -- HA handles the room detection. Supports up to 10 additional zone mappings, Follow-Me interlock, and post-play verification.
 
 ## How It Works
 
@@ -27,17 +27,32 @@ Say a single phrase to any Alexa device in your home. Home Assistant determines 
 ┌──────────────────────────────────────┐
 │  Gates:                              │
 │  ├─ Person home? (optional)          │
-│  ├─ Voice assistant guard? (opt.)    │
-│  ├─ Target player resolved?         │
-│  └─ Target already playing? (opt.)  │
+│  └─ Voice assistant guard? (opt.)    │
 └──────────────┬───────────────────────┘
                │
+               ▼
+┌──────────────────────────────────────┐
+│  Which Echo did you speak to?        │
+│  (Alexa Media last_called, last ~6 s;│
+│  waits up to echo_wait_seconds)      │
+│  ├─ Alexa device map entry           │
+│  └─ Else (optional) player in the    │
+│     Echo's HA area                   │
+└──────────────┬───────────────────────┘
+               │  none found
                ▼
 ┌──────────────────────────────────────┐
 │  Presence detection (priority order) │
 │  ├─ Primary rooms (1:1 mapping)      │
 │  ├─ Extra zones 1-10                 │
 │  └─ Fallback player                  │
+└──────────────┬───────────────────────┘
+               │
+               ▼
+┌──────────────────────────────────────┐
+│  Gates:                              │
+│  ├─ Target player resolved?          │
+│  └─ Target already playing? (opt.)   │
 └──────────────┬───────────────────────┘
                │
                ▼
@@ -53,7 +68,8 @@ Say a single phrase to any Alexa device in your home. Home Assistant determines 
 
 ## Features
 
-- One voice command from any Alexa triggers presence-based room detection
+- One voice command from any Alexa plays in the room of the Echo you spoke to, or in the room where presence is detected
+- Echo-room routing (v7): Alexa device map, or optional same-HA-area match, using Alexa Media Player's `last_called`
 - Priority-ordered presence sensor mapping -- first detected room wins
 - Up to 10 additional zone mappings for zones sharing speakers with other rooms
 - Fallback player when no presence is detected
@@ -77,6 +93,7 @@ Say a single phrase to any Alexa device in your home. Home Assistant determines 
 - An `input_boolean` helper exposed to Alexa via HA Cloud
 - An Alexa Routine that turns the boolean ON on voice command
 - Presence sensors (Aqara FP2, PIR, or any binary_sensor)
+- For Echo-room routing (optional): the Alexa Media Player custom integration (HACS), which provides `last_called`; for the area match, areas set in Home Assistant on the Echoes and on the speakers. Without Alexa Media the wait times out and presence applies.
 
 ## Installation
 
@@ -93,6 +110,9 @@ Say a single phrase to any Alexa device in your home. Home Assistant determines 
 | Trigger entity | _(required)_ | `input_boolean` that fires this automation when Alexa turns it ON. |
 | Presence sensors | `[]` | Binary sensors in priority order -- first ON sensor wins. |
 | Music Assistant players | `[]` | MA players mapped 1:1 with presence sensors (same order). |
+| Alexa device map | _(empty)_ | Comma-separated `alexa_entity=player_entity` pairs (e.g. `media_player.kitchen_echo=media_player.kitchen_ma`). When the Echo you spoke to is in the map, its player wins over presence and over the area match. Use it for an Echo with no area, or a room without a speaker. |
+| Play in the room of the Echo you spoke to (by area) | `false` | When on, plays on the first configured player (target players, extra-zone players, fallback player) in the same Home Assistant area as the Echo you spoke to. The device map overrides it. |
+| Wait for the Echo to be known (seconds) | `8` (0-15) | How long to wait for Alexa Media Player to report which Echo you spoke to before falling back to presence. 0 = don't wait. Only used when the map is set or the area match is on. |
 | Fallback player | _(empty)_ | Speaker to use when no room has presence. |
 
 </details>
@@ -174,9 +194,13 @@ Each slot has two inputs:
 - Extra zone pairs are filtered at template resolution time -- empty slots are silently skipped
 - Post-play verification waits 3 seconds then checks player state; logs a warning if not playing/buffering
 - Follow-Me is disabled before room detection and re-enabled after playback starts, so the radio follows the user between rooms
+- Echo-room routing only runs when the Alexa device map is set or the area match is on; otherwise nothing waits and behaviour is unchanged
+- The Echo you spoke to comes from Alexa Media Player's `last_called`, and only a request made within about 6 seconds before the trigger counts; if two Echoes qualify, the newest wins. (The trigger usually comes 1-3 s after you speak, so an earlier request on another Echo is ignored.) Alexa Media debounces `last_called` (about 3.5 s) and retries routine history (about 4 s), so the routine can start this automation before it knows. If no fresh request is known yet, the automation waits up to `echo_wait_seconds` until one shows up, then falls back to presence. A trigger that doesn't come from Alexa (dashboard, another automation) therefore waits the full time first, and because the mode is `single`, a second play command during that wait is ignored
+- Speaker order: device map entry, then (if the area match is on) the first configured player in the Echo's area, then presence sensors, then the fallback player
 
 ## Changelog
 
+- **v7:** Echo-room routing -- optional `echo_area_routing` plays on the speaker in the same HA area as the Echo you spoke to (the Alexa device map still overrides it), and `echo_wait_seconds` (default 8) waits for Alexa Media to report the Echo. **Behaviour change for device-map users:** v6 accepted a `last_called` of any age, so a radio started from the dashboard went to wherever Alexa was last used, even hours earlier; v7 only accepts a request made within about 6 s before the trigger.
 - **v6:** Post-play verification with logbook warning, explicit defaults on all optional entity inputs (AP-17, AP-44)
 - **v5:** Follow-Me interlock -- disables during room detection, re-enables after playback
 - **v4:** Folded trigger_entity into Stage 1, de-duplicated zone slot descriptions
