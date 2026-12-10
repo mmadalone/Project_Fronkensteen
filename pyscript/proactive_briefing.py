@@ -899,6 +899,7 @@ async def _deliver_briefing(
     sections_override: str = "",
     household_entities_override: str = "",
     output_speaker_override: str = "",
+    fallback_speaker: str = "",
     use_dispatcher: bool = True,
     pipeline_name: str = "",
     pipeline_id: str = "",
@@ -1122,6 +1123,7 @@ async def _deliver_briefing(
         tts_target = output_speaker_override
 
     tts_ok = False
+    tts_speaker = ""
     if not test_mode:
         tts_kwargs = {
             "text": speech_text,
@@ -1133,6 +1135,10 @@ async def _deliver_briefing(
         }
         if tts_target:
             tts_kwargs["target"] = tts_target
+        elif (fallback_speaker
+                and fallback_speaker not in ("unknown", "unavailable", "")):
+            # Presence mode: the caller's own speaker for "nobody detected"
+            tts_kwargs["fallback_speaker"] = fallback_speaker
         if tts_volume and float(tts_volume) > 0:
             tts_kwargs["volume_level"] = float(tts_volume)
         try:
@@ -1142,13 +1148,16 @@ async def _deliver_briefing(
                 tts_resp is not None
                 and tts_resp.get("status") == "queued"
             )
+            if tts_ok:
+                tts_speaker = tts_resp.get("speaker", "") or ""
         except Exception as exc:
             log.error(f"briefing: TTS failed: {exc}")  # noqa: F821
     else:
         log.info(  # noqa: F821
             f"briefing [TEST]: WOULD play TTS via {voice} "
             f"(priority=3, target_mode={tts_target_mode}"
-            f"{', target=' + tts_target if tts_target else ''})"
+            f"{', target=' + tts_target if tts_target else ''}"
+            f"{', fallback=' + fallback_speaker if fallback_speaker and not tts_target else ''})"
         )
 
     # ── Step 7: Dedup register ───────────────────────────────────────────
@@ -1208,6 +1217,7 @@ async def _deliver_briefing(
         "assembled_length": len(assembled),
         "speech_length": len(speech_text),
         "tts_ok": tts_ok,
+        "tts_speaker": tts_speaker,
         "duplicate_detected": is_duplicate,
         "test_mode": test_mode,
         "elapsed_ms": elapsed,
@@ -1305,6 +1315,7 @@ async def proactive_briefing_now(
     sections_override: str = "",
     household_entities_override: str = "",
     output_speaker_override: str = "",
+    fallback_speaker: str = "",
     use_dispatcher: bool = True,
     pipeline_name: str = "",
     pipeline_id: str = "",
@@ -1358,6 +1369,15 @@ async def proactive_briefing_now(
         description: >-
           Media player entity ID for TTS output. Leave empty for
           auto (follow presence).
+        default: ""
+        selector:
+          text: {}
+      fallback_speaker:
+        name: Fallback speaker
+        description: >-
+          Used when there is no speaker override and presence finds nobody
+          (or presence is down): the briefing plays here instead of the
+          house no-presence speaker. Leave empty for the house speaker.
         default: ""
         selector:
           text: {}
@@ -1489,6 +1509,7 @@ async def proactive_briefing_now(
         sections_override=sections_override,
         household_entities_override=household_entities_override,
         output_speaker_override=output_speaker_override,
+        fallback_speaker=fallback_speaker,
         use_dispatcher=use_dispatcher,
         pipeline_name=pipeline_name,
         pipeline_id=pipeline_id,

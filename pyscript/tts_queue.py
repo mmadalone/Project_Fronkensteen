@@ -562,6 +562,45 @@ def _normalize_speaker(s: str) -> str:
     return s
 
 
+SPEAKER_MAP_ENTITY = "sensor.ai_tts_speaker_map"
+
+
+def _publish_speaker_map() -> None:
+    """Publish the loaded speaker cache on sensor.ai_tts_speaker_map.
+
+    Blueprint templates can't read tts_speaker_config.json, so the speakers
+    the queue announces on are published here: `speakers` (each once, in zone
+    priority order, keeping each zone's ranking), `zone_speaker_map` and
+    `zone_priority`. alexa_on_demand_briefing uses `speakers` as the default
+    candidates for its Echo area match. Called after every cache load, so the
+    sensor always matches what the queue routes with.
+    """
+    if not _speaker_cache:
+        return
+    zone_map = _speaker_cache.get("zone_speaker_map") or {}
+    priority = list(_speaker_cache.get("zone_priority") or [])
+    zones = priority + [z for z in zone_map if z not in priority]
+    ordered = []
+    for zone in zones:
+        for s in zone_map.get(zone, []):
+            s = _normalize_speaker(s)
+            if s and s not in ordered:
+                ordered.append(s)
+    try:
+        state.set(  # noqa: F821
+            SPEAKER_MAP_ENTITY, len(ordered),
+            new_attributes={
+                "speakers": ordered,
+                "zone_speaker_map": zone_map,
+                "zone_priority": priority,
+                "friendly_name": "AI TTS Speaker Map",
+                "icon": "mdi:speaker-multiple",
+            },
+        )
+    except Exception as exc:
+        log.warning(f"tts_queue: speaker map publish failed: {exc}")  # noqa: F821
+
+
 async def _ensure_speaker_cache() -> None:
     """Lazy-load speaker/zone mappings.
 
@@ -622,6 +661,7 @@ async def _ensure_speaker_cache() -> None:
             f"{len(zone_priority)} priority zones, "
             f"{len(all_speakers)} speakers"
         )
+        _publish_speaker_map()
     except Exception as exc:
         log.error(  # noqa: F821
             f"tts_queue: speaker cache load failed: {exc}"
@@ -863,12 +903,15 @@ def _zone_presence_entities() -> dict | None:
 
 
 def _presence_fallback() -> tuple:
-    """(presence_down, no_presence_speaker), from binary_sensor.ai_presence_degraded.
+    """(degraded, no_presence_speaker), from binary_sensor.ai_presence_degraded.
 
-    The ai_presence_fallback package resolves the house-wide no-presence
-    speaker (input_text.ai_no_presence_speaker): '' when it is not set, not
-    available, or nobody is home. "Presence down" only counts when there is a
-    speaker to use, so with none set, presence routing is unchanged.
+    degraded: the sensor is on (N or more presence zones unavailable).
+    no_presence_speaker: the house-wide no-presence speaker
+    (input_text.ai_no_presence_speaker) as the ai_presence_fallback package
+    resolves it: '' when it is not set, not available, or nobody is home.
+    _resolve_speaker treats presence as down only when there is a speaker to
+    use (the caller's or this one), so with none, presence routing is
+    unchanged.
     """
     try:
         degraded = state.get("binary_sensor.ai_presence_degraded")  # noqa: F821
@@ -876,10 +919,26 @@ def _presence_fallback() -> tuple:
     except Exception:
         return False, ""
     speaker = str(attrs.get("no_presence_speaker") or "").strip()
-    return (degraded == "on" and speaker != ""), speaker
+    return degraded == "on", speaker
 
 
-async def _resolve_speaker(target_mode: str, target: str | None) -> str | list[str]:
+def _available_fallback(speaker) -> str:
+    """A caller's fallback speaker, normalised; '' when unset or unavailable."""
+    raw = str(speaker or "").strip()
+    if raw.lower() in ("", "unknown", "unavailable", "none"):
+        return ""
+    s = _normalize_speaker(raw)
+    try:
+        if state.get(s) in ("unavailable", None):  # noqa: F821
+            return ""
+    except Exception:
+        return ""
+    return s
+
+
+async def _resolve_speaker(
+    target_mode: str, target: str | None, fallback_speaker: str = ""
+) -> str | list[str]:
     try:
         await _ensure_speaker_cache()
         zone_speaker_map = _speaker_cache["zone_speaker_map"]
@@ -897,7 +956,12 @@ async def _resolve_speaker(target_mode: str, target: str | None) -> str | list[s
         # the zone scan is skipped and the no-presence speaker is used. Otherwise
         # zones are scanned in priority order; when no sensor sees anyone, the
         # no-presence speaker is used, else the default speaker as before.
-        presence_down, np_speaker = _presence_fallback()
+        # A caller's own fallback_speaker (e.g. a blueprint instance's) comes
+        # before the house-wide no-presence speaker in both cases, and is used
+        # whether or not the house reads as occupied (on-demand requests).
+        degraded, np_speaker = _presence_fallback()
+        fb_speaker = _available_fallback(fallback_speaker)
+        presence_down = degraded and (fb_speaker != "" or np_speaker != "")
         if not presence_down:
             zone_entities = _zone_presence_entities()
             for zone in zone_priority:
@@ -925,6 +989,12 @@ async def _resolve_speaker(target_mode: str, target: str | None) -> str | list[s
                         continue
                 # All speakers in this zone unavailable — try next zone
 
+        if fb_speaker:
+            log.debug(  # noqa: F821
+                f"tts_queue: caller fallback speaker {fb_speaker} "
+                f"({'presence down' if presence_down else 'nobody detected'})"
+            )
+            return fb_speaker
         if np_speaker:
             log.debug(  # noqa: F821
                 f"tts_queue: no-presence speaker {np_speaker} "
@@ -1804,6 +1874,9 @@ async def tts_queue_flush_deferred():
 #          priority: 3
 #          target_mode: "presence"
 #
+#      Optional: fallback_speaker="media_player.xxx" plays when no sensor sees
+#      anyone or presence is down, before the house no-presence speaker.
+#
 #   2. Explicit Speaker: target_mode="explicit" + target="media_player.xxx"
 #      Bypass zone routing — always play on the specified speaker.
 #
@@ -1877,6 +1950,7 @@ async def tts_queue_speak(
     volume_restore_delay: int = 8,
     agent: str = "",
     metadata=None,
+    fallback_speaker: str = "",
 ):
     """
     yaml
@@ -2002,6 +2076,18 @@ async def tts_queue_speak(
         required: false
         selector:
           object:
+      fallback_speaker:
+        name: Fallback speaker
+        description: >-
+          Presence mode only. Plays here when no presence sensor sees anyone
+          or presence is down, before the house no-presence speaker and the
+          default speaker. Used even when the house reads as away, so pass it
+          only for on-demand requests. Skipped when unavailable. Empty = no
+          change.
+        required: false
+        selector:
+          entity:
+            domain: media_player
     """
     # Returns: {status, op, queue_length?, priority?, speaker?, preempted?, test_mode?, cache_hit?, cache_key?, error?, reason?}  # noqa: E501
     # Every early return below must release waiters via _fire_not_queued(), or a
@@ -2042,7 +2128,9 @@ async def tts_queue_speak(
                         "reason": "ambient_queue_full"}
 
         test_mode = state.get("input_boolean.ai_test_mode") == "on"  # noqa: F821
-        resolved_speaker = await _resolve_speaker(target_mode, target or None)
+        resolved_speaker = await _resolve_speaker(
+            target_mode, target or None, fallback_speaker
+        )
 
         # Detect announce-native speakers (Sonos/ESP) — these handle their
         # own ducking via announce mode, so playback detection uses a
@@ -2279,6 +2367,7 @@ async def tts_rebuild_speaker_config():
         return {"status": "test_mode_skip"}
 
     result = await _rebuild_speaker_config()
+    await _ensure_speaker_cache()  # reload + republish sensor.ai_tts_speaker_map
     _set_result("ok", **result)
     return result
 
@@ -2569,6 +2658,9 @@ async def tts_queue_startup():
 
     # Rebuild speaker config from registry + existing file
     await _rebuild_speaker_config()
+    # Load the speaker cache now (it would otherwise load at the first
+    # announcement) so sensor.ai_tts_speaker_map exists at boot.
+    await _ensure_speaker_cache()
 
     # ESPHome players: announce-native items end on their playback edge
     try:

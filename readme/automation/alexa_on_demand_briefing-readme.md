@@ -2,7 +2,7 @@
 
 # Alexa On-Demand Briefing
 
-Thin orchestration layer triggered by Alexa-exposed `input_boolean` entities. Two voice commands ("Alexa, turn on Briefing" / "Alexa, turn on Mail Status") toggle the trigger booleans; the blueprint auto-resets them, determines content mode, manages follow-me refcount bypass, and hands off to `pyscript.proactive_briefing_now` for TTS delivery. Deliberately minimal -- pyscript handles TTS routing, agent selection, ducking, and volume internally.
+Thin orchestration layer triggered by Alexa-exposed `input_boolean` entities. Two voice commands ("Alexa, turn on Briefing" / "Alexa, turn on Mail Status") toggle the trigger booleans; the blueprint auto-resets them, determines content mode, works out which Echo you spoke to and plays in its room (optional), manages follow-me refcount bypass, and hands off to `pyscript.proactive_briefing_now` for TTS delivery. Deliberately minimal -- pyscript handles TTS routing, agent selection, ducking, and volume internally.
 
 ## How It Works
 
@@ -35,6 +35,12 @@ Thin orchestration layer triggered by Alexa-exposed `input_boolean` entities. Tw
                         |
                         v
                +-----------------+
+               | Which Echo?     |
+               | (optional)      |
+               +-----------------+
+                        |
+                        v
+               +-----------------+
                | Claim follow-me |
                | bypass (if ON)  |
                +-----------------+
@@ -60,6 +66,7 @@ Thin orchestration layer triggered by Alexa-exposed `input_boolean` entities. Tw
 - Custom LLM prompt override with `{content}` and `{context}` placeholders
 - Jinja2 context template injection evaluated by HA before passing to pyscript
 - Household entity monitoring (CSV entity IDs)
+- Plays in the room of the Echo you spoke to (v2, optional): Alexa device map or same-HA-area match, using Alexa Media Player's `last_called`
 - Presence-based routing with follow-me bypass via refcount scripts
 - Agent dispatcher toggle with manual pipeline fallback
 - Optional person-home gate with multi-person support
@@ -71,6 +78,7 @@ Thin orchestration layer triggered by Alexa-exposed `input_boolean` entities. Tw
 - Two Alexa-exposed `input_boolean` entities (briefing trigger and mail status trigger)
 - `pyscript/proactive_briefing.py` (briefing delivery)
 - Refcount bypass scripts (for follow-me bypass)
+- For Echo-room routing (optional): the Alexa Media Player custom integration (HACS), which provides `last_called`; for the area match, areas set in Home Assistant on the Echoes and on the speakers. Without Alexa Media the wait times out and presence applies.
 - Privacy gate helpers (if privacy gating enabled)
 
 ## Installation
@@ -98,7 +106,11 @@ Thin orchestration layer triggered by Alexa-exposed `input_boolean` entities. Tw
 
 | Input | Default | Description |
 |-------|---------|-------------|
-| `fallback_speaker` | _(required)_ | Speaker used when no presence detected or bypass ON |
+| `alexa_device_map` | _(empty)_ | `alexa_entity=speaker_entity` pairs, separated by commas or one per line (e.g. `media_player.kitchen_echo=media_player.kitchen_speaker`). When the Echo you spoke to is in the map and its speaker is available, the briefing plays there. Overrides the area match. A mapped speaker that is unavailable is skipped. |
+| `echo_area_routing` | `false` | When on, plays on the first available speaker in the same Home Assistant area as the Echo you spoke to, picked from `echo_speakers`. The device map overrides it. |
+| `echo_speakers` | _(empty)_ | Speakers the area match may pick from. Empty = the TTS queue's speakers (`sensor.ai_tts_speaker_map`). |
+| `echo_wait_seconds` | `8` (0-15) | How long to wait for Alexa Media Player to report which Echo you spoke to before falling back to presence. 0 = don't wait. Only used when the map is set or the area match is on. A trigger that doesn't come from Alexa (dashboard button, another automation) also waits this long, and if someone spoke to an Echo in the 6 seconds before it, the briefing plays in that Echo's room. |
+| `fallback_speaker` | _(empty)_ | Optional. Plays here when the Echo gives no speaker and presence finds nobody or is down; also used with Bypass follow-me. Empty = the house no-presence speaker |
 | `tts_volume` | `0.0` | Volume for TTS delivery. 0 = let pyscript handle it |
 | `morning_starts_at` | `05:00:00` | Time when morning tone block begins. 00:00 = use global helper |
 | `afternoon_starts_at` | `12:00:00` | Time when afternoon tone block begins. 00:00 = use global helper |
@@ -112,7 +124,7 @@ Thin orchestration layer triggered by Alexa-exposed `input_boolean` entities. Tw
 | Input | Default | Description |
 |-------|---------|-------------|
 | `bypass_dispatcher` | `false` | Skip agent dispatcher; use manual pipeline |
-| `bypass_follow_me` | `false` | Skip presence-based routing; use fallback speaker |
+| `bypass_follow_me` | `false` | Skip the Echo lookup and presence routing; always play on the fallback speaker (set one in ② Delivery) |
 | `bypass_claim_script` | `script.refcount_bypass_claim` | Refcount bypass claim script |
 | `bypass_release_script` | `script.refcount_bypass_release` | Refcount bypass release script |
 
@@ -129,7 +141,7 @@ Thin orchestration layer triggered by Alexa-exposed `input_boolean` entities. Tw
 | `privacy_tier` | `t2` | Privacy gate tier (off/t1/t2/t3) |
 | `privacy_gate_enabled` | `input_boolean.ai_privacy_gate_enabled` | Privacy gate toggle |
 | `privacy_gate_mode` | `input_select.ai_privacy_gate_mode` | Privacy gate mode selector |
-| `privacy_gate_person` | `person.miquel` | Person entity for tier suppression lookups |
+| `privacy_gate_person` | _(empty)_ | Person entity for tier suppression lookups |
 
 </details>
 
@@ -139,8 +151,15 @@ Thin orchestration layer triggered by Alexa-exposed `input_boolean` entities. Tw
 - **Content mode detection:** Uses `trigger.id` to determine briefing vs. mail mode
 - **Briefing label:** Automatically set to `mail_status`, `morning`, `afternoon`, or `evening` based on trigger and time of day
 - **Dispatcher bypass:** Both `bypass_dispatcher` and `use_dispatcher` inputs are combined -- bypass overrides dispatcher even when enabled
+- **Where it plays (v2):** Bypass follow-me ON with a fallback speaker set -> the fallback speaker; else the Echo's speaker (device map, then area match); else the TTS queue's presence routing; when presence finds nobody or is down -> the instance's fallback speaker, else the house no-presence speaker. The blueprint passes `fallback_speaker` to `pyscript.proactive_briefing_now`.
+- **Which Echo:** Alexa Media Player's `last_called`, and only a request made within about 6 seconds before the trigger counts; if two Echoes qualify, the newest wins. Alexa Media can report a few seconds late, so if no fresh request is known yet the automation waits up to `echo_wait_seconds`, then falls back to presence. Echo routing only runs when the device map is set or the area match is on. Same logic as Alexa Presence-Aware Radio v7.
 - **Follow-me bypass:** Uses refcount claim/release pattern to prevent stuck bypass states when multiple automations share the toggle
 - **Error handling:** `continue_on_error: true` on pyscript calls and bypass operations
+
+## Changelog
+
+- **v2 (2026-12-10):** Plays in the room of the Echo you spoke to: optional `alexa_device_map`, `echo_area_routing` with `echo_speakers`, and `echo_wait_seconds` (default 8). **Behaviour change:** `fallback_speaker` is now also used when presence finds nobody or is down (before v2 it was only used with Bypass follow-me, although its description said otherwise), and it is now optional (empty = the house no-presence speaker). Instances that set a fallback speaker will now hear the briefing there when nobody is detected, instead of at the house no-presence speaker or default speaker.
+- **v1:** Initial version
 
 ## Author
 

@@ -1,28 +1,51 @@
 blueprint:
   name: "Alexa on-demand briefing"
   author: madalone
-  description: >
+  description: |
+    ![Image](https://raw.githubusercontent.com/mmadalone/Project_Fronkensteen/main/images/header/alexa_on_demand_briefing-header.jpeg)
+
     # Alexa On-Demand Briefing
 
     Thin orchestration layer triggered by Alexa-exposed input_booleans.
     Two voice commands ("Alexa, turn on Briefing" / "Alexa, turn on Mail
     Status") toggle the trigger booleans; the blueprint auto-resets them,
-    determines content mode, manages follow-me refcount bypass, and hands
-    off to `pyscript.proactive_briefing_now` for TTS delivery.
+    determines content mode, works out where to play, manages follow-me
+    refcount bypass, and hands off to `pyscript.proactive_briefing_now`
+    for TTS delivery.
 
     ### How it works
 
     1. Alexa toggles an `input_boolean` — blueprint fires immediately.
     2. Auto-offs the trigger boolean (prevents stuck-ON state).
     3. Determines content mode: full briefing or mail-only.
-    4. Optionally bypasses notification follow-me via refcount scripts.
-    5. Calls `proactive_briefing_now` with the right params.
-    6. Releases follow-me bypass if claimed.
+    4. Optionally works out which Echo you spoke to and picks the speaker
+       in its room.
+    5. Optionally bypasses notification follow-me via refcount scripts.
+    6. Calls `proactive_briefing_now` with the right params.
+    7. Releases follow-me bypass if claimed.
+
+    ### Where it plays
+
+    1. **Bypass follow-me on:** the fallback speaker.
+    2. **The Echo you spoke to** (optional): Alexa Media Player's
+       `last_called`, for a request made within ~6 s before the trigger
+       (the newest wins; waits briefly if it isn't reported yet). Its
+       speaker comes from the Alexa device map, else (area match on) a
+       speaker in the same Home Assistant area as the Echo.
+    3. **Presence:** the TTS queue plays in the room where someone is
+       detected. When nobody is detected, or the presence sensors are
+       down, it plays on the fallback speaker, else on the house
+       no-presence speaker.
 
     ### Design
 
     Deliberately minimal — pyscript handles TTS routing, agent selection,
-    ducking, and volume internally. The blueprint is pure glue.
+    ducking, and volume internally. The blueprint is glue plus the Echo
+    lookup.
+
+    ### Recent changes
+    - **v2:** Plays in the room of the Echo you spoke to: optional Alexa device map, area match, a speaker list for the area match (empty = the TTS queue's speakers) and a wait for Alexa Media to report the Echo (same logic as Alexa Presence-Aware Radio v7). The fallback speaker is now also used when presence finds nobody, as its description said, and is optional (empty = the house no-presence speaker)
+    - **v1:** Initial version
 
   domain: automation
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/alexa_on_demand_briefing.yaml
@@ -177,13 +200,91 @@ blueprint:
       icon: mdi:speaker
       collapsed: false
       description: >
-        Fallback speaker and TTS volume.
+        Where the briefing plays: the Echo you spoke to (optional), then
+        presence, then the fallback speaker. Also the TTS volume.
       input:
-        fallback_speaker:
-          name: Fallback speaker
+        alexa_device_map:
+          name: Alexa device → speaker map (optional)
           description: >
-            Speaker used when no presence detected or when
-            follow-me bypass is ON.
+            Maps Alexa media_player entities (Alexa Media Player
+            integration) to speakers. When the Echo you spoke to is in
+            this map and its speaker is available, the briefing plays
+            there. Overrides the area match below (use it for an Echo
+            with no area, or a room without a speaker).
+
+
+            Format: alexa_entity=speaker_entity pairs, separated by commas
+            or one per line.
+
+            Example: media_player.kitchen_echo=media_player.kitchen_speaker
+
+
+            Leave empty (and the area match off) to skip Echo-based
+            routing.
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+        echo_area_routing:
+          name: Play in the room of the Echo you spoke to (by area)
+          description: >
+            When on, the briefing plays on a speaker that shares a Home
+            Assistant area with the Echo you spoke to (Alexa Media
+            Player's last_called), picked from the speaker list below.
+            The Alexa device map above overrides this. Echoes and
+            speakers need their area set in Home Assistant.
+          default: false
+          selector:
+            boolean: {}
+
+        echo_speakers:
+          name: Speakers the area match may pick (optional)
+          description: >
+            The area match picks the first available speaker from this
+            list that is in the Echo's area. Leave empty to use the TTS
+            queue's speakers, the ones announcements already play on
+            (sensor.ai_tts_speaker_map). A room usually has several media
+            players (the Echo itself, Music Assistant players), so the
+            area alone isn't enough.
+          default: []
+          selector:
+            entity:
+              domain: media_player
+              multiple: true
+
+        echo_wait_seconds:
+          name: Wait for the Echo to be known (seconds)
+          description: >
+            Alexa Media Player reports which Echo you spoke to a few
+            seconds after you speak, sometimes after the routine has
+            already started this automation. If it hasn't reported yet,
+            wait up to this long for it before falling back to presence.
+            Only a request made within about 6 seconds before this
+            automation started counts (the newest wins). 0 = don't wait.
+            Only used when the map is set or the area match is on. A
+            trigger that doesn't come from Alexa (a dashboard button,
+            another automation) also waits this long, and if someone spoke
+            to an Echo in the 6 seconds before it, the briefing plays in
+            that Echo's room.
+          default: 8
+          selector:
+            number:
+              min: 0
+              max: 15
+              step: 1
+              unit_of_measurement: s
+              mode: slider
+
+        fallback_speaker:
+          name: Fallback speaker (optional)
+          description: >
+            Plays here when the Echo you spoke to gives no speaker and no
+            presence sensor sees anyone, or the presence sensors are down.
+            Leave empty to use the house no-presence speaker. With "Bypass
+            follow-me" on, the briefing always plays here, so set it if
+            you use that toggle.
+          default: ""
           selector:
             entity:
               domain: media_player
@@ -223,8 +324,8 @@ blueprint:
         bypass_follow_me:
           name: Bypass follow-me
           description: >
-            When ON, skip presence-based routing — always use the
-            fallback speaker directly.
+            When ON, skip the Echo lookup and presence routing — always
+            play on the fallback speaker (set one in ② Delivery).
           default: false
           selector:
             boolean: {}
@@ -395,8 +496,21 @@ variables:
   effective_dispatcher: >-
     {{ v_use_dispatcher and not v_bypass_dispatcher }}
 
-  speaker_override: >-
-    {{ v_fallback_speaker if v_bypass_follow_me | default(false) else '' }}
+  # Echo-room routing (v2, same logic as alexa_presence_radio v7): which Echo
+  # was spoken to is worked out in the actions, after waiting for Alexa Media
+  # if needed. speaker_override is set there too.
+  alexa_device_map: !input alexa_device_map
+  echo_area_flag: !input echo_area_routing
+  echo_speakers_in: !input echo_speakers
+  echo_wait_s: !input echo_wait_seconds
+  _trigger_ts: "{{ now().timestamp() }}"
+  _echo_routing_on: >-
+    {{ (alexa_device_map | default('', true) | string | trim | length > 0)
+       or (echo_area_flag | bool(false)) }}
+  # Bypass follow-me plays on the fallback speaker, when one is set
+  _bypass_to_fallback: >-
+    {{ (v_bypass_follow_me | default(false) | bool(false))
+       and (v_fallback_speaker | default('', true) | string | trim != '') }}
 
 mode: queued
 max: 3
@@ -484,6 +598,94 @@ actions:
         {{ ns.any_home }}
       {% endif %}
 
+  # ── Step 1b: Echo-room routing (optional) ────────────────────────────────
+  # Which Echo was spoken to: Alexa Media's last_called, accepted only for a
+  # request made within ~6 s before the trigger (newest wins). If it hasn't
+  # reported yet (it debounces ~3.5 s and retries routine history every
+  # ~4 s), wait until it does. Same logic as alexa_presence_radio v7.
+  - alias: "Echo routing · which Echo was spoken to (if already known)"
+    variables:
+      _echo: >-
+        {%- set cutoff = (_trigger_ts | float(0) - 6) * 1000 -%}
+        {%- set ns = namespace(e='', ts=0) -%}
+        {%- if _echo_routing_on and not _bypass_to_fallback -%}
+          {%- for s in states.media_player | selectattr('attributes.last_called', 'eq', true) -%}
+            {%- set t = s.attributes.last_called_timestamp | float(0) -%}
+            {%- if t >= cutoff and t > ns.ts -%}
+              {%- set ns.e = s.entity_id -%}
+              {%- set ns.ts = t -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {{ ns.e }}
+
+  - alias: "Echo routing · wait for Alexa Media to report the Echo"
+    if:
+      - condition: template
+        value_template: >-
+          {{ _echo_routing_on and not _bypass_to_fallback and _echo == ''
+             and (echo_wait_s | float(0)) > 0 }}
+    then:
+      - alias: "Wait until a request from the last ~6 s shows up in last_called"
+        wait_template: >-
+          {%- set cutoff = (_trigger_ts | float(0) - 6) * 1000 -%}
+          {{ states.media_player | selectattr('attributes.last_called', 'eq', true)
+             | map(attribute='attributes.last_called_timestamp') | map('float', 0)
+             | select('ge', cutoff) | list | count > 0 }}
+        timeout: "{{ echo_wait_s | float(0) }}"
+        continue_on_timeout: true
+
+  - alias: "Echo routing · resolve the Echo's speaker and where to play"
+    variables:
+      _echo: >-
+        {%- set cutoff = (_trigger_ts | float(0) - 6) * 1000 -%}
+        {%- set ns = namespace(e='', ts=0) -%}
+        {%- if _echo_routing_on and not _bypass_to_fallback -%}
+          {%- for s in states.media_player | selectattr('attributes.last_called', 'eq', true) -%}
+            {%- set t = s.attributes.last_called_timestamp | float(0) -%}
+            {%- if t >= cutoff and t > ns.ts -%}
+              {%- set ns.e = s.entity_id -%}
+              {%- set ns.ts = t -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {{ ns.e }}
+      # Map entry first (if its speaker is available), then (if enabled) the
+      # first available candidate speaker in the Echo's area. Candidates: this
+      # instance's list, else the TTS queue's speakers.
+      _echo_speaker: >-
+        {%- set ns = namespace(p='') -%}
+        {%- if _echo != '' -%}
+          {%- for pair in (alexa_device_map | default('', true) | string).replace('\n', ',').split(',') -%}
+            {%- set parts = pair.split('=') -%}
+            {%- if ns.p == '' and parts | length == 2 and parts[0] | trim == _echo
+                  and parts[1] | trim != ''
+                  and states(parts[1] | trim) not in ['unavailable', 'unknown'] -%}
+              {%- set ns.p = parts[1] | trim -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- if ns.p == '' and (echo_area_flag | bool(false)) -%}
+            {%- set a = area_id(_echo) -%}
+            {%- if a -%}
+              {%- set own = echo_speakers_in | default([], true) -%}
+              {%- set own = [own] if own is string else own | list -%}
+              {%- set cands = own if own | length > 0
+                   else (state_attr('sensor.ai_tts_speaker_map', 'speakers') or []) -%}
+              {%- for p in cands | reject('eq', '') | unique -%}
+                {%- if ns.p == '' and area_id(p) == a
+                      and states(p) not in ['unavailable', 'unknown'] -%}
+                  {%- set ns.p = p -%}
+                {%- endif -%}
+              {%- endfor -%}
+            {%- endif -%}
+          {%- endif -%}
+        {%- endif -%}
+        {{ ns.p }}
+      # Where to play: bypass → the fallback speaker; else the Echo's speaker;
+      # else '' = the TTS queue's presence routing, then the fallback speaker
+      speaker_override: >-
+        {{ v_fallback_speaker | trim if _bypass_to_fallback else _echo_speaker | trim }}
+
   # ── Step 2: Follow-me refcount claim ─────────────────────────────────────
   - alias: "Set follow me was on"
     variables:
@@ -509,6 +711,7 @@ actions:
       briefing_label: "{{ briefing_label | trim }}"
       sections_override: "{{ effective_sections }}"
       output_speaker_override: "{{ speaker_override }}"
+      fallback_speaker: "{{ v_fallback_speaker | default('', true) | trim }}"
       use_dispatcher: "{{ effective_dispatcher }}"
       pipeline_name: "{{ v_pipeline_name }}"
       tts_volume: "{{ v_tts_volume }}"
