@@ -1,6 +1,6 @@
 {
   "name": "Project Fronkensteen",
-  "homeassistant": "2025.1.0",
+  "homeassistant": "2025.7.0",
   "render_readme": true,
   "zip_release": true,
   "filename": "project_fronkensteen.zip",
