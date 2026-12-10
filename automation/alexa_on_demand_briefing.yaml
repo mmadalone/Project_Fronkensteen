@@ -30,8 +30,8 @@ blueprint:
     2. **The Echo you spoke to** (optional): Alexa Media Player's
        `last_called`, for a request made within ~6 s before the trigger
        (the newest wins; waits briefly if it isn't reported yet). Its
-       speaker comes from the Alexa device map, else (area match on) a
-       speaker in the same Home Assistant area as the Echo.
+       speaker comes from the Echo → speaker list, else (area match on)
+       a speaker in the same Home Assistant area as the Echo.
     3. **Presence:** the TTS queue plays in the room where someone is
        detected. When nobody is detected, or the presence sensors are
        down, it plays on the fallback speaker, else on the house
@@ -44,13 +44,13 @@ blueprint:
     lookup.
 
     ### Recent changes
-    - **v2:** Plays in the room of the Echo you spoke to: optional Alexa device map, area match, a speaker list for the area match (empty = the TTS queue's speakers) and a wait for Alexa Media to report the Echo (same logic as Alexa Presence-Aware Radio v7). The fallback speaker is now also used when presence finds nobody, as its description said, and is optional (empty = the house no-presence speaker)
+    - **v2:** Plays in the room of the Echo you spoke to: an optional Echo → speaker list (an Echo and a speaker per row, picked from dropdowns; needs HA 2025.7), area match, a candidate list for the area match (empty = the TTS queue's speakers) and a wait for Alexa Media to report the Echo (same logic as Alexa Presence-Aware Radio v7). The fallback speaker is now also used when presence finds nobody, as its description said, and is optional (empty = the house no-presence speaker)
     - **v1:** Initial version
 
   domain: automation
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/alexa_on_demand_briefing.yaml
   homeassistant:
-    min_version: "2024.10.0"
+    min_version: "2025.7.0"
 
   input:
     # ===========================================================================
@@ -203,37 +203,47 @@ blueprint:
         Where the briefing plays: the Echo you spoke to (optional), then
         presence, then the fallback speaker. Also the TTS volume.
       input:
-        alexa_device_map:
-          name: Alexa device → speaker map (optional)
+        echo_map:
+          name: Alexa device → speaker list (optional)
           description: >
-            Maps Alexa media_player entities (Alexa Media Player
-            integration) to speakers. When the Echo you spoke to is in
-            this map and its speaker is available, the briefing plays
-            there. Overrides the area match below (use it for an Echo
-            with no area, or a room without a speaker).
-
-
-            Format: alexa_entity=speaker_entity pairs, separated by commas
-            or one per line.
-
-            Example: media_player.kitchen_echo=media_player.kitchen_speaker
-
-
-            Leave empty (and the area match off) to skip Echo-based
-            routing.
-          default: ""
+            Pick an Echo (Alexa Media Player integration) and the speaker
+            the briefing should play on when you speak to it. Overrides
+            the area match below (use it for an Echo with no area, or a
+            room without a speaker). A speaker that is unavailable or
+            doesn't exist is skipped. Leave it empty (and the area match
+            off) to skip Echo-based routing.
+          default: []
           selector:
-            text:
-              multiline: true
+            object:
+              multiple: true
+              label_field: echo
+              description_field: speaker
+              fields:
+                echo:
+                  label: Echo
+                  required: true
+                  selector:
+                    entity:
+                      filter:
+                        - integration: alexa_media
+                          domain: media_player
+                speaker:
+                  label: Speaker
+                  required: true
+                  selector:
+                    entity:
+                      filter:
+                        - domain: media_player
 
         echo_area_routing:
           name: Play in the room of the Echo you spoke to (by area)
           description: >
             When on, the briefing plays on a speaker that shares a Home
             Assistant area with the Echo you spoke to (Alexa Media
-            Player's last_called), picked from the speaker list below.
-            The Alexa device map above overrides this. Echoes and
-            speakers need their area set in Home Assistant.
+            Player's last_called), picked from "Speakers the area match
+            may pick" below. The Echo → speaker list above overrides
+            this. Echoes and speakers need their area set in Home
+            Assistant.
           default: false
           selector:
             boolean: {}
@@ -262,11 +272,11 @@ blueprint:
             wait up to this long for it before falling back to presence.
             Only a request made within about 6 seconds before this
             automation started counts (the newest wins). 0 = don't wait.
-            Only used when the map is set or the area match is on. A
-            trigger that doesn't come from Alexa (a dashboard button,
-            another automation) also waits this long, and if someone spoke
-            to an Echo in the 6 seconds before it, the briefing plays in
-            that Echo's room.
+            Only used when the speaker list has rows or the area match
+            is on. A trigger that doesn't come from Alexa (a dashboard
+            button, another automation) also waits this long, and if
+            someone spoke to an Echo in the 6 seconds before it, the
+            briefing plays in that Echo's room.
           default: 8
           selector:
             number:
@@ -499,13 +509,28 @@ variables:
   # Echo-room routing (v2, same logic as alexa_presence_radio v7): which Echo
   # was spoken to is worked out in the actions, after waiting for Alexa Media
   # if needed. speaker_override is set there too.
-  alexa_device_map: !input alexa_device_map
+  echo_map_rows: !input echo_map
   echo_area_flag: !input echo_area_routing
   echo_speakers_in: !input echo_speakers
   echo_wait_s: !input echo_wait_seconds
   _trigger_ts: "{{ now().timestamp() }}"
+  # Echo → speaker rows: a list of {echo, speaker}. Read defensively (HA does
+  # not validate input values): only rows with both an Echo and a speaker
+  # count, and only those two values are kept, as plain strings
+  _echo_rows: >-
+    {%- set m = echo_map_rows | default([], true) -%}
+    {%- set m = [m] if m is mapping else ([] if (m is string or m is not iterable) else m) -%}
+    {%- set ns = namespace(rows=[]) -%}
+    {%- for r in m if r is mapping -%}
+      {%- set e = r.get('echo') | default('', true) | string | trim -%}
+      {%- set sp = r.get('speaker') | default('', true) | string | trim -%}
+      {%- if e != '' and sp != '' -%}
+        {%- set ns.rows = ns.rows + [{'echo': e, 'speaker': sp}] -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {{ ns.rows }}
   _echo_routing_on: >-
-    {{ (alexa_device_map | default('', true) | string | trim | length > 0)
+    {{ (_echo_rows is not string and _echo_rows | count > 0)
        or (echo_area_flag | bool(false)) }}
   # Bypass follow-me plays on the fallback speaker, when one is set
   _bypass_to_fallback: >-
@@ -650,18 +675,17 @@ actions:
           {%- endfor -%}
         {%- endif -%}
         {{ ns.e }}
-      # Map entry first (if its speaker is available), then (if enabled) the
-      # first available candidate speaker in the Echo's area. Candidates: this
-      # instance's list, else the TTS queue's speakers.
+      # Echo → speaker list first (if that speaker is available), then (if
+      # enabled) the first available candidate speaker in the Echo's area.
+      # Candidates: this instance's list, else the TTS queue's speakers.
       _echo_speaker: >-
         {%- set ns = namespace(p='') -%}
         {%- if _echo != '' -%}
-          {%- for pair in (alexa_device_map | default('', true) | string).replace('\n', ',').split(',') -%}
-            {%- set parts = pair.split('=') -%}
-            {%- if ns.p == '' and parts | length == 2 and parts[0] | trim == _echo
-                  and parts[1] | trim != ''
-                  and states(parts[1] | trim) not in ['unavailable', 'unknown'] -%}
-              {%- set ns.p = parts[1] | trim -%}
+          {%- for row in (_echo_rows if _echo_rows is not string else []) if row is mapping -%}
+            {%- set sp = row.get('speaker', '') | string | trim -%}
+            {%- if ns.p == '' and (row.get('echo', '') | string | trim) == _echo and sp != ''
+                  and states(sp) not in ['unavailable', 'unknown'] -%}
+              {%- set ns.p = sp -%}
             {%- endif -%}
           {%- endfor -%}
           {%- if ns.p == '' and (echo_area_flag | bool(false)) -%}

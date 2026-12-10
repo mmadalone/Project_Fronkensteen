@@ -59,14 +59,12 @@ blueprint:
     complete voice-controlled radio system.
 
     ### Recent changes
+    - **v8:** The Alexa device map is now a list you fill in from dropdowns: an Echo and a Music Assistant player per row (needs HA 2025.7). The old text map still works, is checked after the list, and also accepts one pair per line
     - **v7:** Echo-room stop — optional Alexa device map and `echo_area_routing`: stop only the speaker in the room of the Echo you spoke to (Alexa Media Player's last_called for a request made within ~6 s before the trigger, newest wins, waiting up to `echo_wait_seconds` for it), when that speaker is playing; otherwise the previous behaviour
     - **v6:** Empty-list guard on stop/pause action (AP-16), `>` → `>-` on condition template (§3.7), `default: []` on `players_to_stop`, `debug_summary` trace variable
-    - **v5:** Empty player_list guard in stop_targets template (AP-16), `>` → `>-` on variable templates (§3.7), explicit `default: []` on auto-reset choose
-    - **v4:** Template hardening & error resilience — `| int(-1)` guard on `detected_index`, trigger `id:`, all inputs in `variables:`, `continue_on_error` on service calls, `===` dividers
-    - **v3:** Template safety (`| default()` on states()), §3.2 section naming/dividers, explicit `conditions: []`
 
   homeassistant:
-    min_version: 2024.10.0
+    min_version: 2025.7.0
 
   input:
     # ===========================================================================
@@ -161,16 +159,42 @@ blueprint:
               domain: binary_sensor
               multiple: true
 
-        alexa_device_map:
-          name: Alexa device → player map (optional)
+        echo_map:
+          name: Alexa device → player list (optional)
           description: >
-            Maps Alexa media_player entities (Alexa Media Player
-            integration) to players. When the Echo you spoke to is in this
-            map and its player is playing, only that player is stopped.
-            Overrides the area match below.
+            Pick an Echo (Alexa Media Player integration) and the Music
+            Assistant player to stop when you speak to it; it is stopped
+            alone only when it is playing. Overrides the area match below.
+          default: []
+          selector:
+            object:
+              multiple: true
+              label_field: echo
+              description_field: speaker
+              fields:
+                echo:
+                  label: Echo
+                  required: true
+                  selector:
+                    entity:
+                      filter:
+                        - integration: alexa_media
+                          domain: media_player
+                speaker:
+                  label: Music Assistant player
+                  required: true
+                  selector:
+                    entity:
+                      filter:
+                        - integration: music_assistant
+                          domain: media_player
 
-
-            Format: comma-separated alexa_entity=player_entity pairs, e.g.
+        alexa_device_map:
+          name: Alexa device → player map, old text format (optional)
+          description: >
+            From before v8 and still works, but the list above is easier
+            and is checked first. Format: alexa_entity=player_entity
+            pairs, separated by commas or one per line, e.g.
             media_player.alexa=media_player.living_room_ma
           default: ""
           selector:
@@ -195,8 +219,8 @@ blueprint:
             If Alexa Media Player hasn't reported which Echo you spoke to
             yet, wait up to this long for it. Only a request made within
             about 6 seconds before this automation started counts (the
-            newest wins). 0 = don't wait. Only used when the map is set or
-            the area match is on.
+            newest wins). 0 = don't wait. Only used when the player list or
+            the old text map is set, or the area match is on.
           default: 7
           selector:
             number:
@@ -278,12 +302,29 @@ variables:
   radio_booleans_list: !input radio_booleans
 
   # Echo-room stop (v7): which Echo was spoken to is worked out in the actions
+  echo_map_rows: !input echo_map
   alexa_device_map: !input alexa_device_map
   echo_area_flag: !input echo_area_routing
   echo_wait_s: !input echo_wait_seconds
   _trigger_ts: "{{ now().timestamp() }}"
+  # Echo → speaker rows: a list of {echo, speaker}. Read defensively (HA does
+  # not validate input values): only rows with both an Echo and a speaker
+  # count, and only those two values are kept, as plain strings
+  _echo_rows: >-
+    {%- set m = echo_map_rows | default([], true) -%}
+    {%- set m = [m] if m is mapping else ([] if (m is string or m is not iterable) else m) -%}
+    {%- set ns = namespace(rows=[]) -%}
+    {%- for r in m if r is mapping -%}
+      {%- set e = r.get('echo') | default('', true) | string | trim -%}
+      {%- set sp = r.get('speaker') | default('', true) | string | trim -%}
+      {%- if e != '' and sp != '' -%}
+        {%- set ns.rows = ns.rows + [{'echo': e, 'speaker': sp}] -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {{ ns.rows }}
   _echo_routing_on: >-
-    {{ (alexa_device_map | default('', true) | string | trim | length > 0)
+    {{ (_echo_rows is not string and _echo_rows | count > 0)
+       or (alexa_device_map | default('', true) | string | trim | length > 0)
        or (echo_area_flag | bool(false)) }}
 
   detected_index: >-
@@ -380,11 +421,18 @@ actions:
           {%- endfor -%}
         {%- endif -%}
         {{ ns.e }}
-      # Map entry first, then (if enabled) a configured player in the Echo's area
+      # Echo → player list first, then the old text map (commas or one per
+      # line), then (if enabled) a configured player in the Echo's area
       _echo_player: >-
         {%- set ns = namespace(p='') -%}
         {%- if _echo != '' -%}
-          {%- for pair in (alexa_device_map | default('', true) | string).split(',') -%}
+          {%- for row in (_echo_rows if _echo_rows is not string else []) if row is mapping -%}
+            {%- set pl = row.get('speaker', '') | string | trim -%}
+            {%- if ns.p == '' and (row.get('echo', '') | string | trim) == _echo and pl != '' -%}
+              {%- set ns.p = pl -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- for pair in (alexa_device_map | default('', true) | string).replace('\n', ',').split(',') -%}
             {%- set parts = pair.split('=') -%}
             {%- if ns.p == '' and parts | length == 2 and parts[0] | trim == _echo -%}
               {%- set ns.p = parts[1] | trim -%}
