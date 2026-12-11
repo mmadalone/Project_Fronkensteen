@@ -21,7 +21,9 @@
 # =============================================================================
 blueprint:
   name: Voice Handoff — Agent Switching
-  description: >-
+  description: |
+    ![Image](https://raw.githubusercontent.com/mmadalone/Project_Fronkensteen/main/images/header/voice_handoff-header.jpeg)
+
     Switches the satellite pipeline when the LLM handoff tool sets
     ai_handoff_pending or when the dispatcher fires ai_handoff_request.
     Optionally plays farewell (TTS) and greeting (satellite), then
@@ -1279,8 +1281,10 @@ actions:
   - alias: "8d · Persist handoff context to var entity + L2"
     continue_on_error: true
     action: pyscript.save_handoff_context
+    # Field is `handoff_context`: pyscript 3.0 reserves `context`, and the schema error it
+    # raises stops the run even with continue_on_error (style guide AP-93).
     data:
-      context: "{{ handoff_context }}"
+      handoff_context: "{{ handoff_context }}"
 
   # ─────────────────────────────────────────────────────────────────────────
   # 9. Switch pipeline to target

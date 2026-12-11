@@ -717,6 +717,7 @@ async def _process_email(
         announce_voice = _helper_str("input_text.ai_default_tts_voice", "tts.home_assistant_cloud")
         agent_entity = ""
         announce_voice_id = ""
+        persona = ""  # read by the dedup_announce metadata below; was never set (NameError)
         dispatch_resp = None
         try:
             dispatch_call = pyscript.agent_dispatch(  # noqa: F821
@@ -730,6 +731,7 @@ async def _process_email(
             if dispatch_resp:
                 agent_entity = dispatch_resp.get("agent", "")
                 announce_voice_id = dispatch_resp.get("tts_voice", "")
+                persona = dispatch_resp.get("persona", "") or ""
         except Exception:
             pass  # Fallback voice is fine
 

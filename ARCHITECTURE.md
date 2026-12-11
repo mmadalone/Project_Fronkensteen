@@ -88,8 +88,8 @@ How the pieces fit together.
 | Module | Services | Role |
 |--------|----------|------|
 | `agent_dispatcher.py` | `agent_dispatch`, `dispatcher_resolve_engine` | 7-priority routing engine. Selects which persona responds. Discovers agents from Assist Pipelines. |
-| `agent_whisper.py` | `agent_whisper`, `agent_interaction_log` | Silent inter-agent context sharing. Mood detection, topic tracking, auto-keyword learning. |
-| `voice_handoff.py` | `voice_handoff_*`, `save_handoff_context` | Live persona switching mid-conversation. Pipeline save/restore. |
+| `agent_whisper.py` | `agent_whisper`, `agent_interaction_log`, `save_handoff_context` | Silent inter-agent context sharing. Mood detection, topic tracking, auto-keyword learning. |
+| `voice_handoff.py` | `voice_handoff_*` | Live persona switching mid-conversation. Pipeline save/restore. |
 | `voice_session.py` | `voice_session_*` | Mic lifecycle: continuous listening, session timeouts, pending queue. |
 | `tts_queue.py` | `tts_queue_speak`, `tts_queue_clear` | 5-level priority queue. Speaker discovery, volume ducking, playback timing, caching, mood injection. Central audio bottleneck. |
 | `duck_manager.py` | `duck_manager_*` | Reference-counted volume ducking. Snapshot/restore with user-adjustment protection. |

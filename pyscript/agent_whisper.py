@@ -1729,13 +1729,16 @@ async def _save_handoff_context(context_str: str):
 
 
 @service(supports_response="optional")  # noqa: F821
-async def save_handoff_context(context: str = ""):
+async def save_handoff_context(handoff_context: str = ""):
     """Save cross-agent handoff context to var entity + L2 for persistence."""
+    # The field is `handoff_context`, not `context`: pyscript 3.0 reserves `context`
+    # (and `trigger_type`) and fails any service call that sends it (style guide AP-93).
     if _is_test_mode():
         log.info("agent_whisper [TEST]: would save handoff context")  # noqa: F821
         return
 
-    await _save_handoff_context(context or "")
+    # str(): HA renders templates to native types, so a context could arrive as a number
+    await _save_handoff_context(str(handoff_context or ""))
     return {"status": "ok", "op": "save_handoff_context"}
 
 
