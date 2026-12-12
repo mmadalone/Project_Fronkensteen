@@ -1825,6 +1825,12 @@ async def whisper_retag_automation(
       match known automation patterns but lack the source_automation tag,
       and re-tag them. Run with dry_run=true first to preview.
     fields:
+      dry_run:
+        description: Preview only, change nothing. Defaults to true.
+        required: false
+        example: true
+        selector:
+          boolean:
     """
     if _is_test_mode():
         log.info("agent_whisper [TEST]: would retag automation entries")  # noqa: F821
