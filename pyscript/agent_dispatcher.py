@@ -79,6 +79,9 @@ ENTITY_REGISTRY_FILE = "/config/.storage/core.entity_registry"
 # Any pipeline named "<Persona> - <Variant>" registers as variant
 # <variant> (lowercased, spaces→underscores). No allowlist needed.
 KEYWORD_DISPLAY_ENTITY = "sensor.ai_keyword_display"
+# The Dispatcher as a conversation agent (custom_components/
+# project_fronkensteen/conversation.py), for remotes and other devices.
+DISPATCHER_AGENT = "conversation.fronkensteen_dispatcher"
 KEYWORD_AGENT_SELECT = "input_select.ai_keyword_agent_select"
 
 # ── Time-of-Day Era Helpers ──────────────────────────────────────────────────
@@ -265,6 +268,11 @@ def _build_from_pipelines(
 
         # Skip pipelines in the exclusion list (e.g., UC3 with degraded TTS)
         if pname.lower() in _excluded:
+            continue
+
+        # An assistant that uses the Dispatcher itself is no persona: picking
+        # it would send the question round in a circle.
+        if engine == DISPATCHER_AGENT:
             continue
 
         # Derive persona and variant from the pipeline display name
@@ -728,6 +736,62 @@ def _resolve_pipeline_by_id(
     return result
 
 
+@pyscript_compile  # noqa: F821
+def _resolve_fallback_setting(value, pipeline_id_map) -> dict:
+    """Turn the fallback setting into an agent conversation.process accepts.
+
+    Takes an assistant (pipeline) name, an agent ID or the old "homeassistant".
+    HA rejects anything but a real agent ID, and that stops the caller's whole
+    run (AP-61). Returns {agent, pipeline_name, known}.
+    """
+    ha_agent = "conversation.home_assistant"
+    legacy = ("", "homeassistant", "home_assistant", "unknown", "unavailable")
+    wanted = str(value or "").strip().lower()
+    agent, name, known = "", "", True
+    items = list((pipeline_id_map or {}).values())
+    if wanted in legacy:
+        agent = ha_agent
+    elif wanted.startswith("conversation."):
+        agent = wanted
+    else:
+        for item in items:
+            if (item.get("name") or "").strip().lower() == wanted:
+                agent = item.get("conversation_engine") or ""
+                name = item.get("name") or ""
+                break
+    if not agent:
+        agent, name, known = ha_agent, "", False
+    if agent in legacy:
+        agent = ha_agent
+    if not name:
+        for item in items:
+            if item.get("conversation_engine") == agent:
+                name = item.get("name") or ""
+                break
+    return {"agent": agent, "pipeline_name": name, "known": known}
+
+
+def _get_fallback_agent(setting_entity: str) -> dict:
+    """Read a fallback setting; always returns an agent that exists."""
+    try:
+        value = state.get(setting_entity)  # noqa: F821
+    except Exception:
+        value = ""
+    id_map = (_cache or {}).get("pipeline_id_map", {})
+    found = _resolve_fallback_setting(value, id_map)
+    try:
+        state.get(found["agent"])  # noqa: F821  (NameError when the entity doesn't exist)
+    except Exception:
+        found = _resolve_fallback_setting("", id_map)
+        found["known"] = False
+    if not found["known"]:
+        log.warning(  # noqa: F821
+            f"agent_dispatcher: {setting_entity} = {value!r} is neither an assistant "
+            f"nor an agent — using {found['agent']}"
+        )
+    return found
+
+
 # ── Pure-Python Sync Helpers ─────────────────────────────────────────────────
 
 @pyscript_compile  # noqa: F821
@@ -1049,7 +1113,7 @@ async def agent_dispatch(
     """
     if _is_test_mode():
         log.info("agent_dispatcher [TEST]: would dispatch intent_text=%s wake_word=%s", intent_text[:50] if intent_text else "", wake_word)  # noqa: F821
-        return {"status": "test_mode_skip", "agent": "homeassistant", "reason": "test_mode"}
+        return {"status": "test_mode_skip", "agent": "conversation.home_assistant", "reason": "test_mode"}
 
     global _round_robin_index
     t_start = time.monotonic()
@@ -1062,11 +1126,10 @@ async def agent_dispatch(
 
         # ── I-46: Budget fallback gate — bypass all routing ──
         if state.get("input_boolean.ai_budget_fallback_active") == "on":  # noqa: F821
-            fallback_agent = (
-                state.get("input_text.ai_budget_fallback_agent") or "homeassistant"  # noqa: F821
-            ).strip()
+            fallback = _get_fallback_agent("input_text.ai_budget_fallback_agent")
             result = {
-                "agent": fallback_agent,
+                "agent": fallback["agent"],
+                "pipeline_name": fallback["pipeline_name"],
                 "persona": "fallback",
                 "verbosity": "standard",
                 "variant": "standard",
@@ -1082,14 +1145,10 @@ async def agent_dispatch(
 
         # ── Bypass mode: cache unavailable, direct routing ──
         if _bypass_active:
-            try:
-                fallback_agent = (
-                    state.get("input_text.ai_dispatcher_fallback_pipeline") or "homeassistant"  # noqa: F821
-                ).strip()
-            except Exception:
-                fallback_agent = "homeassistant"
+            fallback = _get_fallback_agent("input_text.ai_dispatcher_fallback_pipeline")
             result = {
-                "agent": fallback_agent,
+                "agent": fallback["agent"],
+                "pipeline_name": fallback["pipeline_name"],
                 "persona": "bypass",
                 "verbosity": "standard",
                 "variant": "standard",

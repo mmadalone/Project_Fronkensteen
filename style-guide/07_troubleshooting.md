@@ -637,9 +637,9 @@ Diagnosis:
 Pyscript modules cache state in memory. After editing a `.py` file, the module must be reloaded for changes to take effect. Unlike automations, there is no "Reload Pyscript" button in Developer Tools → YAML.
 
 Options:
-1. **Service call:** Developer Tools → Actions → `pyscript.reload`. This reloads all pyscript modules without restarting HA. Registered services are re-registered, but any in-memory state (counters, caches, active timers) is lost.
+1. **Service call:** Developer Tools → Actions → `pyscript.reload`. Without `global_ctx` it only loads files that changed or failed to load (pyscript also does that by itself when you save a file). To reload one module that is loaded but broken, pass `global_ctx: file.<module>` (AP-95). `global_ctx: "*"` reloads all of them. A reloaded module re-registers its services and loses its in-memory state (counters, caches, active timers).
 2. **Full HA restart:** Settings → System → Restart. Use this if `pyscript.reload` doesn't pick up changes (rare, usually means a syntax error prevented reload).
 
-**Caution:** `pyscript.reload` resets all in-memory state. If the TTS queue has items pending, they're lost. If the duck manager has an active reference count, it resets to zero (which may be what you want if it's stuck, or may cause a volume jump if a legitimate duck was in progress). If `memory.py` has a pending write batch, it may be lost — check `memory.db` timestamps after reload.
+**Caution:** `global_ctx: "*"` resets all in-memory state. If the TTS queue has items pending, they're lost. If the duck manager has an active reference count, it resets to zero (which may be what you want if it's stuck, or may cause a volume jump if a legitimate duck was in progress). If `memory.py` has a pending write batch, it may be lost — check `memory.db` timestamps after reload.
 
 > **Cross-references:** §13.6.1 (log access protocol — tail/grep/surgical reads apply to pyscript logs too), §13.9 (conversation agent debugging — now includes orchestration layer), §13.10 (nuclear options — pyscript.reload is between levels 1 and 2).

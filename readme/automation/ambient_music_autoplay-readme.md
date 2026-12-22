@@ -75,7 +75,7 @@ Automatically starts ambient music when a zone becomes occupied during qualifyin
 - Media player entity for the target zone
 - Pyscript service: `pyscript.music_library_play` (for composer mode)
 - `input_boolean` for per-instance kill switch
-- `input_boolean.ai_ducking_flag` (playback protection)
+- `sensor.ai_ducking_flag` (playback protection)
 
 ## Installation
 
@@ -124,7 +124,7 @@ Automatically starts ambient music when a zone becomes occupied during qualifyin
 | Input | Default | Description |
 |-------|---------|-------------|
 | `skip_if_playing` | `true` | Don't start music if the target player is already playing |
-| `skip_if_tts_active` | `true` | Don't start music if voice ducking is active (input_boolean.ai_ducking_flag) |
+| `skip_if_tts_active` | `true` | Don't start music if voice ducking is active (sensor.ai_ducking_flag) |
 | `auto_stop_vacancy` | `true` | Stop playback when the zone becomes vacant |
 | `vacancy_delay` | `5 minutes` | How long vacancy must hold before stopping music |
 
@@ -138,7 +138,7 @@ Automatically starts ambient music when a zone becomes occupied during qualifyin
 | `focus_behavior` | `silent` | Focus mode behavior: `silent` (no music), `focus_playlist` (switch to focus playlist), `normal` (ignore focus mode) |
 | `focus_playlist_uri` | `""` | Alternative playlist for focus mode (only used when focus behavior is "Focus playlist") |
 | `guest_mode_entity` | `input_boolean.ai_guest_mode` | Guest mode entity |
-| `bedtime_entity` | `input_boolean.ai_bedtime_active` | Bedtime entity |
+| `bedtime_entity` | `sensor.ai_bedtime_active` | Bedtime entity |
 | `bedtime_behavior` | `skip` | Bedtime behavior: `skip` (no music during bedtime), `wind_down` (play wind-down sounds) |
 | `music_follow_me_entity` | `input_boolean.ai_music_follow_me` | Music follow-me entity |
 | `skip_if_follow_me` | `true` | Don't start ambient music if music follow-me is actively moving playback between rooms |

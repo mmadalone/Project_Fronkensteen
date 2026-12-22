@@ -261,6 +261,7 @@ When a new email arrives via the IMAP integration, this blueprint determines whi
 |-------|---------|-------------|
 | `enable_notify_threshold` | `false` | Gate TTS against user's notification threshold preference |
 | `email_priority` | `3` | TTS queue priority (0=emergency, 1=alert, 2=normal, 3=low, 4=ambient) |
+| `message_max_age` | `house` | "Too old after": an announcement that had to wait longer, for example during a phone call, is dropped. `house` = `input_number.ai_tts_max_age_minutes` (alerts never), `0` = never, or a number of minutes |
 
 </details>
 
@@ -276,6 +277,7 @@ When a new email arrives via the IMAP integration, this blueprint determines whi
 
 ## Changelog
 
+- **v1.7.0:** New input `message_max_age` ("Too old after"): what had to wait too long during a phone call is dropped.
 - **v1.6.0:** New `no_presence_mode` input (section 2): `home` (default, previous behaviour), `always` or `never` (skip the no-presence speaker for this instance; `fallback_mode` applies). New `presence_down_threshold` input: `house` (default), `all`, or a typed number of this automation's own presence sensors. Replaces the old known limit that an instance could not refuse the house-wide speaker.
 - **v1.5.0:** New `no_presence_speaker` input (section 2) -- when presence is down or no sensor sees anyone and someone is home, the email is announced on this speaker, else the house-wide `input_text.ai_no_presence_speaker`. Main flow and reminder loop. `fallback_mode` now applies only when no no-presence speaker is available.
 - **v1.4.1:** 3-layer email sanitization (URL/MIME/base64 stripping, content policy prompt injection, TTS catch-all).

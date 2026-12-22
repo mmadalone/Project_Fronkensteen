@@ -3,6 +3,8 @@
 Listens to extended_openai_conversation.conversation.finished events, writes
 sensor.ai_last_conversation_response for reactive banter, stores raw responses
 in L2 memory, and provides a summarization service for batch compression.
+Ends an open-mic session (sensor.ai_continuous_conversation_active) on a goodbye
+said to the satellite that has the session.
 
 Package: ai_conversation_sensor.yaml
 Blueprint: conversation_summarizer.yaml
@@ -13,6 +15,7 @@ from typing import Any
 from shared_utils import (
     build_result_entity_name,
     get_person_slugs,
+    load_entity_config,
     normalize_owner,
     session_people,
 )
@@ -58,6 +61,44 @@ _SUMMARY_SYSTEM_PROMPT = (
     "Focus on what the user asked and what the assistant did or said."
 )
 
+# ── End of an Open-Mic Session ────────────────────────────────────────────────
+# While this sensor is "on", voice_handoff.yaml, voice_handoff.py and
+# voice_session.py keep reopening the mic after each answer. They stop when it
+# turns "off". The agent has a tool for that, but never used it (0 of 4
+# goodbyes, 2026-12-11 to 12-20), so the words decide.
+# Whoever switches it "on" names the satellite in its `satellite` attribute.
+_SESSION_SENSOR = "sensor.ai_continuous_conversation_active"
+# In these long sessions people talk about goodbyes, and "that's all" is an
+# ordinary answer. Only the user's own farewell ends them, said on its own.
+_LONG_SESSIONS = ("input_boolean.ai_therapy_mode", "input_boolean.ai_interview_mode")
+
+# Defaults; entity_config.yaml can replace either list:
+#   conversation_end_phrases:
+#     farewells: [goodbye, ...]   # said by the user or the assistant
+#     finished: [we're done, ...] # said by the user
+# Accents, capitals and punctuation don't matter.
+_FAREWELLS = [
+    "goodbye", "good bye", "bye", "see you later", "see you tomorrow", "see ya",
+    "see you next time", "see you next week", "catch you later", "talk to you later", "good night", "goodnight", "farewell",
+    "adiós", "hasta luego", "hasta mañana", "hasta la vista", "hasta la próxima", "nos vemos",
+    "buenas noches", "chao", "adéu", "fins després", "fins demà", "fins aviat",
+    "bona nit",
+]
+_FINISHED = [
+    "we're done", "we are done", "were done", "that's all", "that is all",
+    "that'll be all", "that will be all", "nothing else", "no more questions",
+    "end the conversation", "end conversation", "stop listening",
+    "eso es todo", "nada más", "hemos terminado", "ya está",
+    "això és tot", "res més", "hem acabat", "ja està",
+]
+# May stand next to a _FINISHED phrase: "okay, that's all for now, thanks".
+_FILLERS = (
+    "ok okay uh um er so well right alright then now here for today tonight please "
+    "thanks thank you very much i think guess and yeah yes no cool great perfect "
+    "vale bueno pues gracias muchas por hoy ahora de momento si "
+    "d acord gracies moltes per avui ara moment"
+).split()
+
 # ── Result Entity Name Cache ─────────────────────────────────────────────────
 result_entity_name: dict[str, str] = {}
 
@@ -72,6 +113,124 @@ def _set_result(state_value: str = "ok", **attrs: Any) -> None:
     _ensure_result_entity_name()
     attrs.update(result_entity_name)
     state.set(_RESULT_ENTITY, value=state_value, new_attributes=attrs)  # noqa: F821
+
+
+# ── End of an Open-Mic Session ────────────────────────────────────────────────
+
+@pyscript_compile  # noqa: F821
+def _find_ending(user_text: str, response_text: str, farewells: list, finished: list, fillers: list,
+                 names: str | None = None) -> str:
+    """Return what ends the conversation ("user: goodbye"), or "" to go on.
+
+    With names (a long session; the words the agent goes by): only a farewell of
+    the user that is a clause of its own, such as "Adiós, doctor". Otherwise:
+
+    - A farewell anywhere in the user's words ("turn off the lights, bye").
+    - A "finished" phrase that is a clause of its own, so "we're done" ends it
+      and "we're done with the laundry" doesn't.
+    - A farewell in the assistant's last sentence, unless it ends by asking
+      something.
+    """
+    import re as _re
+    import unicodedata as _ud
+
+    def words(text):
+        text = _ud.normalize("NFKD", str(text or "").lower())
+        text = "".join([c for c in text if not _ud.combining(c)])
+        return " ".join(_re.sub(r"[^a-z0-9]+", " ", text).split())
+
+    def has(text, phrase):
+        return bool(phrase) and f" {phrase} " in f" {text} "
+
+    def own_clause(phrases, allowed):
+        for clause in _re.split(r"[.,;:!?\n]+", str(user_text or "")):
+            clause = words(clause)
+            for phrase in phrases:
+                if has(clause, phrase):
+                    rest = f" {clause} ".replace(f" {phrase} ", " ", 1).split()
+                    if all([w in allowed for w in rest]):
+                        return f"user: {phrase}"
+        return ""
+
+    farewells = [words(p) for p in farewells]
+    if names is not None:
+        return own_clause(farewells, list(fillers) + words(names).split() + ["doctor", "doctora", "doc"])
+
+    said = words(user_text)
+    for phrase in farewells:
+        if has(said, phrase):
+            return f"user: {phrase}"
+
+    ending = own_clause([words(p) for p in finished], fillers)
+    if ending:
+        return ending
+
+    # Stage directions ("[excited]", "*burp*") may follow the last sentence
+    reply = _re.sub(r"\[[^\]]*\]|\*[^*]*\*", " ", str(response_text or "")).strip()
+    if reply and not reply.endswith("?"):
+        sentences = [s for s in _re.split(r"[.!?\n]+", reply) if words(s)]
+        last = words(sentences[-1]) if sentences else ""
+        for phrase in farewells:
+            if has(last, phrase):
+                return f"assistant: {phrase}"
+    return ""
+
+
+def _said_to_session_satellite(device_id: str | None) -> bool:
+    """Was this said to the satellite that has the open-mic session?
+
+    A remote, typed text and an automation carry no device, so they never are.
+    When the session doesn't say where it is, or its satellite has no device to
+    compare with, any satellite counts.
+    """
+    if not device_id:
+        return False
+    satellite = (state.getattr(_SESSION_SENSOR) or {}).get("satellite") or ""  # noqa: F821
+    if not satellite:
+        return True
+    try:
+        from homeassistant.helpers import entity_registry as _er
+
+        entry = _er.async_get(hass).async_get(satellite)  # noqa: F821
+    except Exception as exc:
+        log.warning(f"[{_MODULE}] can't look up {satellite}: {exc}")  # noqa: F821
+        return True
+    return entry is None or not entry.device_id or entry.device_id == device_id
+
+
+def _end_session_on_goodbye(user_text: str, response_text: str, agent_entity_id: str = "",
+                            device_id: str | None = None) -> None:
+    """Switch an open-mic session off when its own conversation is over."""
+    try:
+        if state.get(_SESSION_SENSOR) != "on":  # noqa: F821
+            return
+    except NameError:
+        return
+    names = None
+    for mode in _LONG_SESSIONS:
+        try:
+            if state.get(mode) == "on":  # noqa: F821
+                names = ""
+        except NameError:
+            pass
+    if names is not None and agent_entity_id:
+        try:
+            names = (state.getattr(agent_entity_id) or {}).get("friendly_name") or ""  # noqa: F821
+        except NameError:
+            pass
+    phrases = (load_entity_config() or {}).get("conversation_end_phrases") or {}
+    ending = _find_ending(
+        user_text, response_text,
+        phrases.get("farewells") or _FAREWELLS,
+        phrases.get("finished") or _FINISHED,
+        _FILLERS, names,
+    )
+    if not ending or not _said_to_session_satellite(device_id):
+        return
+    attrs = dict(state.getattr(_SESSION_SENSOR) or {})  # noqa: F821
+    attrs["ended_by"] = ending
+    state.set(_SESSION_SENSOR, value="off", new_attributes=attrs)  # noqa: F821
+    log.info(f"[{_MODULE}] conversation ended ({ending}), the mic stays closed")  # noqa: F821
 
 
 # ── Test Mode ────────────────────────────────────────────────────────────────
@@ -240,6 +399,9 @@ def _on_conversation_finished(**kwargs):
     agent_entity_id = getattr(user_input, "agent_id", None) or (
         user_input.get("agent_id", "") if isinstance(user_input, dict) else ""
     )
+    device_id = getattr(user_input, "device_id", None) or (
+        user_input.get("device_id") if isinstance(user_input, dict) else None
+    )
 
     # Guard: skip automation-driven conversation calls (prevent banter/L2 pollution)
     if user_text.startswith((
@@ -260,6 +422,11 @@ def _on_conversation_finished(**kwargs):
     # Extract response from last message
     last_msg = messages[-1] if messages else {}
     response_text = last_msg.get("content", "") if isinstance(last_msg, dict) else ""
+
+    # Before the guards below: a goodbye also counts when the answer is empty or
+    # a bare tool call. Text in [MARKERS] comes from automations, not from a user.
+    if not user_text.startswith("["):
+        _end_session_on_goodbye(user_text, response_text, agent_entity_id, device_id)
 
     # Guard: skip empty/None responses
     if not response_text:

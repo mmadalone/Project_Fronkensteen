@@ -51,5 +51,8 @@ custom_components/project_fronkensteen/bundle/
 
 # Household offsite-backup jobs (MEGA S4): this box only, not part of Project Fronkensteen
 pyscript/backup_offsite_*.py
+# Household fileserver setup (state helper, Kodi requests) for the Device Rescue and
+# UPS Power Cut blueprints: this box only (also excluded in the sync script)
+packages/fileserver_*.yaml
 # duck_manager runtime snapshot (crash recovery), written live; never ship it
 pyscript/duck_snapshot.json

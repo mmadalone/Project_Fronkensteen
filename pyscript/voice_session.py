@@ -349,7 +349,7 @@ async def voice_session_continuous(
     try:
         state.set(  # noqa: F821
             "sensor.ai_continuous_conversation_active", "on",
-            new_attributes={"icon": "mdi:microphone-message", "friendly_name": "AI Continuous Conversation Active"},
+            new_attributes={"satellite": satellite, "icon": "mdi:microphone-message", "friendly_name": "AI Continuous Conversation Active"},
         )
     except Exception as exc:
         log.warning("voice_session: continuous toggle failed: %s", exc)  # noqa: F821

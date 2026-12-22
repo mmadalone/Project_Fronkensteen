@@ -1,6 +1,6 @@
 # AI Phone Call Detection
 
-Detects active phone calls through each person's HA Companion App call-state sensor and defers TTS playback while a call is in progress. When the call ends, any deferred TTS items are automatically flushed and played back. Part of the I-30 integration milestone.
+Detects active phone calls through each person's HA Companion App call-state sensor and defers TTS playback while a call is in progress. When the call ends, the deferred TTS items are played, except the ones that are too old by then. Part of the I-30 integration milestone.
 
 ## What's Inside
 
@@ -18,6 +18,7 @@ Detects active phone calls through each person's HA Companion App call-state sen
 | `automation.ai_phone_call_end` | Automation | Fires once no phone is ringing or offhook and at least one is idle; clears the flag, flushes deferred TTS after a 2 s delay |
 | `sensor.ai_phone_call_active` | Sensor (pyscript `state.set`) | Current call state (`on`/`off`), written by the automations through `pyscript.set_sensor_value`. Seeded `off` at startup by `state_bridge.py` |
 | `input_boolean.ai_phone_call_defer_tts` | Input Boolean | Whether to defer TTS during calls |
+| `input_number.ai_tts_max_age_minutes` | Input Number | Normal announcements older than this (minutes) are dropped. 0 = never. Alerts and briefings always play; blueprint instances can have their own limit ("Too old after") |
 
 ## Dependencies
 

@@ -76,8 +76,9 @@ Manages the LLM-driven user preference interview. Activates interview mode (hot 
 
 - **Continuous conversation loop** -- keeps the mic cycling (same pattern as `voice_handoff.yaml`) so the agent asks multiple questions without wake word
 - **Auto-timeout** -- automatically deactivates after a configurable number of minutes
-- **No-speech detection** -- exits after 3 consecutive short sessions (< 12 seconds), indicating the user walked away
-- **Progress tracking** -- reads `input_text.ai_interview_progress` and injects "already asked" context into `extra_system_prompt` to avoid repeating questions
+- **No-speech detection** -- exits after 3 turns in a row without an answer, indicating the user walked away
+- **Goodbye** -- "Goodbye" as a sentence of its own ends the interview
+- **Progress tracking** -- reads `sensor.ai_interview_progress` and injects "already asked" context into `extra_system_prompt` to avoid repeating questions
 - **Pre-seed from existing data** -- calls `pyscript.user_interview_preseed` to load known preferences before starting
 - **Toggle suppression** -- temporarily disables notification/follow-me toggles during the interview, restores on exit
 - **TTS opening question** -- speaks the first question via TTS queue in the correct agent voice
@@ -91,8 +92,8 @@ Manages the LLM-driven user preference interview. Activates interview mode (hot 
 - A `media_player` entity for the satellite's speaker
 - A TTS entity for the agent's voice
 - `input_boolean.ai_interview_mode` (or custom toggle)
-- `input_boolean.ai_continuous_conversation_active`
-- `input_text.ai_interview_progress` for progress tracking
+- `sensor.ai_continuous_conversation_active`
+- `sensor.ai_interview_progress` for progress tracking
 - `pyscript.user_interview_preseed`, `pyscript.user_interview_auto_import`, and `pyscript.tts_queue_speak` services
 - A silence media file accessible via URL
 
@@ -122,6 +123,7 @@ Manages the LLM-driven user preference interview. Activates interview mode (hot 
 | **Auto-timeout (minutes)** | `30` | Automatically deactivate after this many minutes (5--120) |
 | **Interview language** | `"English"` | Language for the interview (English, Spanish, Valencian, Dutch, Portuguese) |
 | **Start message** | `"Alright, time to get to know you..."` | Opening line spoken when the interview begins |
+| **Start message when continuing** | `"Let's carry on with the interview..."` | Spoken instead of the start message when your name is known already. Empty = always the start message |
 | **TTS voice entity** | `""` | TTS entity for the agent's voice (e.g., `tts.elevenlabs_rick_text_to_speech`) |
 | **Suppress during interview** | `[]` | Input booleans to turn OFF during interview; restored to ON when done |
 | **Interview system prompt** | *(built-in)* | LLM guidance injected via `extra_system_prompt` on every mic reopen |
@@ -141,10 +143,10 @@ Manages the LLM-driven user preference interview. Activates interview mode (hot 
 | **Budget floor (%)** | `30` | Minimum budget remaining % to start/continue the interview |
 | **Bypass follow-me** | `false` | Pause notification follow-me during interview |
 | **Auto-import on startup** | `true` | Scan `/config/interview/` on HA start for `interview_{user}.yaml` files and import matching persons |
-| **Continuous conversation entity** | `input_boolean.ai_continuous_conversation_active` | Boolean controlling the conversation loop |
+| **Continuous conversation entity** | `sensor.ai_continuous_conversation_active` | Boolean controlling the conversation loop |
 | **Follow-me notification entity** | `input_boolean.ai_notification_follow_me` | Boolean controlling follow-me notifications |
 | **Voice mood entity** | `input_boolean.ai_voice_mood_enabled` | Boolean controlling voice mood modulation |
-| **Interview progress entity** | `input_text.ai_interview_progress` | input_text storing interview progress JSON |
+| **Interview progress entity** | `sensor.ai_interview_progress` | Where the answered topics are kept: the sensor of `user_interview.py` (JSON in its attribute `progress_json`), or an `input_text` holding that JSON |
 
 ### ④ Privacy
 
@@ -164,14 +166,15 @@ Manages the LLM-driven user preference interview. Activates interview mode (hot 
 
 - `mode: restart` with `max_exceeded: silent` -- toggling interview mode OFF kills the running loop cleanly.
 - The continuous loop uses four exit conditions: deadline reached, 3 consecutive no-speech events, toggle turned OFF, or continuous flag cleared.
-- No-speech detection counts sessions shorter than 12 seconds as "no speech" -- resets to 0 on any session longer than 12 seconds.
+- No-speech detection counts a turn as speech when the agent answered since the mic opened (`sensor.ai_last_conversation_response`), however short it was.
 - `extra_system_prompt` on `assist_satellite.start_conversation` injects the progress context into the agent's system prompt for each turn.
-- The progress context parses `input_text.ai_interview_progress` as JSON and formats it as "ALREADY ASKED (do NOT repeat these): category.key, ..." to prevent the agent from re-asking answered questions.
+- The progress context parses the attribute `progress_json` of `sensor.ai_interview_progress` and formats it as "ALREADY ASKED (do NOT repeat these): category.key, ..." to prevent the agent from re-asking answered questions.
 - `continue_on_error: true` on TTS, toggle suppression, and mic-open steps ensures the interview continues even if individual steps fail.
 - The pre-seed step calls `pyscript.user_interview_preseed` with `user: "miquel"` to populate progress from existing L1/L2 data.
 
 ## Changelog
 
+- **v1.1 (2026-12):** The listening loop works again: it ended at once, because its sensor was switched with `input_boolean`. Say goodbye to end the interview; only a goodbye to the interview's own satellite counts. `continuous_conversation_entity` must be a sensor. The agent knows what you have answered before, also for its first question; it read `input_text.ai_interview_progress`, which no longer exists. New input `resume_message`: the opening line when your name is known already.
 - **v2 (2026-03-26):** Added `ha_start` trigger + `auto_import_on_startup` input for automatic interview file import on HA restart. Added budget gate, privacy gate, dispatcher toggle, user resolution, follow-me bypass, voice mood toggle, configurable prompts, tool suppression, exchange logging, interview style/depth, custom topics.
 - **v1:** Initial blueprint
 

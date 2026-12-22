@@ -24,6 +24,8 @@ blueprint:
 
     ### Recent changes
 
+    - **v4.2.4:** Fix TTS steps that stopped the run (missing response_variable)
+
     - **v4.2.3:** Sync from bedtime_routine_plus.yaml — presence gate
     `states[sensor] is defined` guard + `as_datetime()` wrapper (bug fix),
     `| bool(false)` on `presence_require_all_val` and `weekend_profile_active`,
@@ -1462,6 +1464,7 @@ actions:
 
           - alias: "TTS — preset bedtime announcement"
             action: pyscript.tts_queue_speak
+            response_variable: _tts_result
             data:
               text: "{{ bedtime_message }}"
               voice: "{{ dispatch_voice }}"
@@ -1704,6 +1707,7 @@ actions:
                         sequence:
                           - alias: "TTS — settling-in message"
                             action: pyscript.tts_queue_speak
+                            response_variable: _tts_result
                             data:
                               text: "{{ settling_message }}"
                               voice: "{{ dispatch_voice }}"
@@ -1867,6 +1871,7 @@ actions:
 
                   - alias: "TTS — preset goodnight"
                     action: pyscript.tts_queue_speak
+                    response_variable: _tts_result
                     data:
                       text: "{{ gn_context_message }}"
                       voice: "{{ dispatch_voice }}"
@@ -2067,6 +2072,7 @@ actions:
         default:
           - alias: "TTS — conversational bedtime announcement"
             action: pyscript.tts_queue_speak
+            response_variable: _tts_result
             data:
               text: "{{ bedtime_message }}"
               voice: "{{ dispatch_voice }}"
@@ -2235,6 +2241,7 @@ actions:
                                   {{ (bedtime_music | default({})).get('file_path', '') | length > 0 }}
                             sequence:
                               - action: pyscript.tts_queue_speak
+                                response_variable: _tts_result
                                 data:
                                   media_file: "{{ bedtime_music.file_path }}"
                                   target: "{{ speaker_entity | default('') }}"
@@ -2295,6 +2302,7 @@ actions:
 
       - alias: "TTS — conversational goodnight"
         action: pyscript.tts_queue_speak
+        response_variable: _tts_result
         data:
           text: "{{ goodnight_message }}"
           voice: "{{ dispatch_voice }}"

@@ -28,6 +28,14 @@ blueprint:
     ai_handoff_pending or when the dispatcher fires ai_handoff_request.
     Optionally plays farewell (TTS) and greeting (satellite), then
     reopens the mic.
+
+    ### Recent changes
+
+    - **v1.1:** Error replies from the agent are no longer spoken; a goodbye
+      to this satellite closes the mic; the new agent hears who handed you over; a greeting held
+      during a phone call isn't played afterwards
+
+    - **v1:** Earlier changes are in the git history
   domain: automation
   author: madalone
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/voice_handoff.yaml
@@ -269,7 +277,8 @@ blueprint:
           name: Continuous Conversation After Handoff
           description: >-
             Keep the mic open after each response so the user can continue
-            talking without a wake word. Exits after timeout or when a new
+            talking without a wake word. Ends when you say goodbye or "we're
+            done", after three silent turns, after the timeout, or when a new
             handoff fires (mode: restart).
           default: false
           selector:
@@ -748,7 +757,7 @@ actions:
           Always end your responses with a statement, never with a question. Do not ask the user what they need help with or prompt them to speak.
         {% endif %}
       continuous_stop_instruction: >-
-        {% if enable_continuous_conversation | default(false) %}
+        {% if continuous_enabled | default(false) | bool(false) %}
           If the user wants to end the conversation (goodbye, stop, done, we're done, that's all), call pyscript.set_sensor_value with entity_id sensor.ai_continuous_conversation_active and value off to signal the system.
         {% endif %}
       rendered_extra_prompt: >-
@@ -1056,6 +1065,16 @@ actions:
                 data:
                   agent_id: "{{ llm_lines_agent }}"
                   text: "[HANDOFF — do NOT call any functions or tools. Respond only with speech text.] {{ farewell_prompt }}"
+              # An error reply carries its message as speech. It isn't text to relay (AP-94).
+              - alias: "Drop an error reply (the fixed text is used)"
+                if:
+                  - condition: template
+                    value_template: >-
+                      {{ llm_result is not defined
+                         or (llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+                then:
+                  - variables:
+                      llm_result: {response: {speech: {plain: {}}}}
               - alias: "Set farewell speech"
                 variables:
                   farewell_speech: >-
@@ -1091,6 +1110,16 @@ actions:
                     data:
                       agent_id: "{{ resolved_agent }}"
                       text: "[HANDOFF — do NOT call any functions or tools. Respond only with speech text.] {{ farewell_prompt }}"
+                  # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                  - alias: "Drop an error reply (the fixed text is used)"
+                    if:
+                      - condition: template
+                        value_template: >-
+                          {{ llm_result is not defined
+                             or (llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+                    then:
+                      - variables:
+                          llm_result: {response: {speech: {plain: {}}}}
                   - alias: "Set farewell speech"
                     variables:
                       farewell_speech: >-
@@ -1130,6 +1159,7 @@ actions:
           target_mode: explicit
           target: "{{ speaker_entity }}"
           priority: 1
+          max_age_minutes: 2  # held during a phone call: useless once the moment has passed
           duck: "{{ not bypass_ducking }}"
       - alias: "Log if farewell TTS failed"
         if:
@@ -1322,10 +1352,18 @@ actions:
   # ─────────────────────────────────────────────────────────────────────────
   # 10-11. Greeting + mic reopen (AFTER pipeline switch — target agent's voice)
   # ─────────────────────────────────────────────────────────────────────────
-  # 9b. Capture source agent name before greeting logic (available to step 10c outside if block)
+  # 9b. Source agent name for the greeting and for step 10c (outside the if block).
+  #     From the pipeline the satellite was on, not sensor.ai_last_interaction:
+  #     that is whoever spoke last anywhere, such as an alert (2026-12-20: "handed
+  #     off from Rick" after a handoff from Deadpool). Its topic only counts when
+  #     it belongs to the same agent.
   - alias: "Set last agent for esp"
     variables:
-      _last_agent_for_esp: "{{ states('sensor.ai_last_interaction') }}"
+      _last_agent_for_esp: "{{ (saved_persona | default('', true) | string).split(' - ')[0] | replace('_', ' ') | trim }}"
+      _last_agent_topic: >-
+        {% if states('sensor.ai_last_interaction') | lower | replace('_', ' ') == _last_agent_for_esp %}
+          {{ state_attr('sensor.ai_last_interaction', 'topic') | default('', true) }}
+        {% endif %}
 
   # ─────────────────────────────────────────────────────────────────────────
   # 9c · Agent theme jingle before greeting  # ─────────────────────────────────────────────────────────────────────────
@@ -1438,9 +1476,9 @@ actions:
             {% if event_topic | length > 0 %}
               {{ event_topic }}
             {% else %}
-              {{ state_attr('sensor.ai_last_interaction', 'topic') | default('') }}
+              {{ _last_agent_topic | default('', true) }}
             {% endif %}
-          _last_agent: "{{ states('sensor.ai_last_interaction') }}"
+          _last_agent: "{{ _last_agent_for_esp }}"
           _ctx: >-
             {{ handoff_context | default('', true) | trim }}
           _topic_line: >-
@@ -1511,6 +1549,16 @@ actions:
                 data:
                   agent_id: "{{ llm_lines_agent }}"
                   text: "[HANDOFF — do NOT call any functions or tools. Respond only with speech text.] {{ greeting_prompt }}"
+              # An error reply carries its message as speech. It isn't text to relay (AP-94).
+              - alias: "Drop an error reply (the fixed text is used)"
+                if:
+                  - condition: template
+                    value_template: >-
+                      {{ llm_result is not defined
+                         or (llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+                then:
+                  - variables:
+                      llm_result: {response: {speech: {plain: {}}}}
               - alias: "Set greeting speech"
                 variables:
                   greeting_speech: >-
@@ -1546,6 +1594,16 @@ actions:
                     data:
                       agent_id: "{{ resolved_agent }}"
                       text: "[HANDOFF — do NOT call any functions or tools. Respond only with speech text.] {{ greeting_prompt }}"
+                  # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                  - alias: "Drop an error reply (the fixed text is used)"
+                    if:
+                      - condition: template
+                        value_template: >-
+                          {{ llm_result is not defined
+                             or (llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+                    then:
+                      - variables:
+                          llm_result: {response: {speech: {plain: {}}}}
                   - alias: "Set greeting speech"
                     variables:
                       greeting_speech: >-
@@ -1585,6 +1643,7 @@ actions:
           target_mode: explicit
           target: "{{ speaker_entity }}"
           priority: 1
+          max_age_minutes: 2  # held during a phone call: useless once the moment has passed
           duck: "{{ not bypass_ducking }}"
 
       - alias: "Log if greeting TTS failed"
@@ -1714,6 +1773,8 @@ actions:
         data:
           entity_id: sensor.ai_continuous_conversation_active
           value: "on"
+          # A goodbye said to another satellite doesn't end this session.
+          attrs_json: "{{ {'satellite': satellite_entity, 'ended_by': ''} | to_json }}"
           icon: "mdi:microphone-message"
           friendly_name: "AI Continuous Conversation Active"
         continue_on_error: true
@@ -1806,6 +1867,18 @@ actions:
                    'paused', 'unknown'] }}
               timeout: "00:00:45"
               continue_on_timeout: true
+            # E1. Is the session still open? Same test as `while` above, which
+            # only runs after this iteration. Without it the mic opened once more
+            # after a goodbye, after the third silent turn and after a deadline
+            # (2026-12-20). A false condition ends this iteration only; `while`
+            # then ends the loop.
+            - alias: "Stop here when the session is over"
+              condition: template
+              value_template: >-
+                {{ as_timestamp(now()) < loop_deadline | float
+                   and as_timestamp(now()) < loop_hard_deadline | float
+                   and no_speech_count | int(0) < 3
+                   and states('sensor.ai_continuous_conversation_active') != 'off' }}
             # E2. Post-playback buffer — CALIBRATION (2026-08-20).
             # Step 10b applies this on the main path before opening the mic, but
             # the loop had NO equivalent, so it reopened 0.09s after the

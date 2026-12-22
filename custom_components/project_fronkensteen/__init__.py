@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, Platform
 from homeassistant.core import Event, HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
@@ -21,6 +21,9 @@ from .const import DOMAIN, VERSION
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 _LOGGER = logging.getLogger(__name__)
+
+# The Dispatcher conversation agent; part of the voice feature group.
+PLATFORMS = [Platform.CONVERSATION]
 
 STORAGE_VERSION = 1
 STORAGE_KEY = DOMAIN
@@ -219,11 +222,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _seed)
         )
 
+    if "voice" in features:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload. Does NOT remove installed files or services."""
+    if "voice" in hass.data.get(DOMAIN, {}).get("features", []):
+        if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+            return False
     hass.data.get(DOMAIN, {}).pop("features", None)
     hass.data.get(DOMAIN, {}).pop("store", None)
     return True

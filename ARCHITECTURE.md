@@ -9,7 +9,7 @@ How the pieces fit together.
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                     TIER 2 — BLUEPRINTS (Features)                      │
-│  80 automation + 36 script blueprints                                   │
+│  83 automation + 38 script blueprints                                   │
 │  User-facing features: bedtime, wake-up, notifications, banter,         │
 │  briefings, music, calendar, theatrical debates, therapy, privacy       │
 │                                                                         │
@@ -151,11 +151,11 @@ How the pieces fit together.
 
 | Module | Services | Role |
 |--------|----------|------|
-| `system_health.py` | — (sensor only) | Validates 7 subsystems every 30 min. Weighted scoring, state transitions. |
-| `system_recovery.py` | — (event-driven) | 7 recovery playbooks, exponential backoff, circuit breaker. Triggered by health events. |
+| `system_health.py` | `system_health_check` | Validates 7 subsystems every 30 min: every pyscript service is registered and answers, every module's sensor exists, voice engines are available. Weighted scoring, state transitions. |
+| `system_recovery.py` | `recovery_run` | Confirm, repair, check, retry, alert. Reloads only the dead module (`global_ctx: file.<module>`), or once, on the last try, the voice engine's config entry (never Home Assistant Cloud), and calls it repaired only when the health check agrees. Triggered by health events. |
 | `state_bridge.py` | `set_sensor_value`, `save_budget_state` | Generic bridge service for blueprints that can't call `state.set()`. Seeds 68 sensors on startup. |
 | `toggle_audit.py` | — (auto-triggered) | Source-attributed logging of every AI kill switch change. SQLite storage. |
-| `conversation_sensor.py` | — (event-triggered) | Tracks conversation metrics. Captures `extended_openai_conversation.conversation.finished` events. |
+| `conversation_sensor.py` | — (event-triggered) | Tracks conversation metrics. Ends an open-mic session on a goodbye said to the satellite that has it (`satellite` attribute of `sensor.ai_continuous_conversation_active`). Captures `extended_openai_conversation.conversation.finished` events. |
 | `entity_history.py` | `entity_history_query` | HA recorder queries for agents. |
 | `entropy_correlator.py` | `entropy_correlate` | Cross-source entropy pattern analysis. |
 | `satellite_idle_reset.py` | — (auto-triggered) | Resets idle voice satellites to default pipeline. |
@@ -205,7 +205,9 @@ event.fire("ai_foo", data)  →  trigger: event: ai_foo
 | `ai_bedtime_advisory` | predictive_schedule | bedtime_winddown blueprint |
 | `ai_routine_deviation` | routine_fingerprint | routine_deviation_actions blueprint |
 | `ai_health_category_degraded` | system_health | system_recovery |
-| `ai_recovery_exhausted` | system_recovery | system_recovery package (alert) |
+| `ai_recovery_exhausted` | system_recovery (repairs didn't help) | system_recovery package, system_recovery_alert blueprint |
+| `ai_recovery_alert` | system_recovery (nothing to repair it with) | system_recovery package, system_recovery_alert blueprint |
+| `ai_recovery_completed` | system_recovery (health check back at 1.0) | system_recovery package (clears the notification) |
 | `tts_queue_item_completed` | tts_queue | theatrical_mode, focus_guard |
 | `ai_project_status_changed` | project_promote | project_sync blueprint (status-change notification) |
 
@@ -217,7 +219,7 @@ User (UI/dashboard)     Helper entity              Pyscript / Blueprint
 sets value          →   input_boolean.ai_foo   ←   reads via state.get()
 ```
 
-Helpers are the user's configuration API. 460 helpers across 3 tiers (254 Essential, 80 Per-User, 126 Dev Tuning). Pyscript modules and blueprints read them; users and the dashboard write them. System-managed helpers (timestamps, flags) are written by code.
+Helpers are the user's configuration API. 462 helpers across 3 tiers (256 Essential, 80 Per-User, 126 Dev Tuning). Pyscript modules and blueprints read them; users and the dashboard write them. System-managed helpers (timestamps, flags) are written by code.
 
 ---
 
@@ -355,7 +357,7 @@ Trace any feature back to its components.
 | **Budget exhausted** | Daily cost exceeds `ai_budget_daily_cost_limit` | Fallback agent (`ai_budget_fallback_agent`). Pipelines saved/restored at midnight. |
 | **TTS queue stuck** | Item age exceeds `ai_tts_stuck_timeout_minutes` | Watchdog auto-clears queue. Fires `ai_tts_queue_stuck` event. |
 | **Refcount stranded** | `counter.ai_notification_follow_me_bypass_refcount > 0` and stale > TTL | Watchdog resets to 0 every 2 minutes. Follow-me re-enables. |
-| **System health degraded** | Weighted score below threshold | `system_recovery.py` activates: 7 playbooks, exponential backoff, circuit breaker (3 retries/hour max). |
+| **System health degraded** | Any of the 7 category grades drops | `system_recovery.py` confirms the fault, reloads the dead module (a voice engine's integration only on the last try), checks the result, retries with exponential backoff (3 repairs/hour max), then alerts with the problem and what to do. |
 | **Pyscript reload** | HA integration reload | `state_bridge.py` re-seeds all 62 runtime sensors. Budget state restored from JSON. |
 
 ---
@@ -390,8 +392,8 @@ L1 is injected into every agent system prompt via the `ai_context_hot.yaml` pack
 │   └── budget_state.json             Budget persistence (auto-generated)
 ├── packages/
 │   └── ai_*.yaml                     47 packages (glue layer)
-├── automation/*.yaml                  80 automation blueprints (features)
-├── script/*.yaml                      36 script blueprints (features)
+├── automation/*.yaml                  83 automation blueprints (features)
+├── script/*.yaml                      38 script blueprints (features)
 ├── helpers_input_*.yaml              6 helper definition files (251 entities)
 ├── helpers_counter.yaml              Counter helpers
 ├── memory.db                         L2 memory database (auto-created)

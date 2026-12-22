@@ -173,7 +173,7 @@ bedtime_routine_core:
 
 | Input | Type | Default | Description |
 |---|---|---|---|
-| `bedtime_active_entity` | input_boolean | `input_boolean.ai_bedtime_active` | Signals routine is running (suppresses naggers) |
+| `bedtime_active_entity` | sensor | `sensor.ai_bedtime_active` | Signals routine is running (suppresses naggers) |
 | `test_mode` | boolean | false | Skip device actions; only run TTS + logbook |
 | `enable_memory` | boolean | true | Store bedtime timestamp via pyscript.memory_set |
 | `post_tts_delay` | number | 3 | Pause after each TTS to let audio finish (0-15s) |
@@ -198,6 +198,7 @@ bedtime_routine_core:
 
 ## Changelog
 
+- **v1.1:** The bedtime signal changes again, so naggers and the dispatcher notice the routine. `bedtime_active_entity` must be a sensor.
 - **v1:** Initial version — preset media only, fixed countdown, full device stack
 
 ## Author

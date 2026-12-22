@@ -23,6 +23,8 @@ blueprint:
 
     ### Recent changes
 
+    - **v1.2:** The startup step also runs on Home Assistant before 2026.8 (its trigger never fired there)
+
     - **v1.1:** Now Playing sensor is optional (default empty, was a household ID)
 
     - **v1:** Initial implementation
@@ -268,10 +270,10 @@ triggers:
       - "idle"
       - "off"
 
-  # 5. HA restart — recover session if Kodi is playing (fires after all
-  # integrations finish setup so pyscript services are registered).
-  - trigger: event
-    event_type: homeassistant_started
+  # 5. HA restart — recover session if Kodi is playing (fires once HA has
+  # started, on every version: AP-105).
+  - trigger: homeassistant
+    event: start
     id: ha_start
 
 # ── Conditions ──────────────────────────────────────────────────────────────

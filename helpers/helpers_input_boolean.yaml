@@ -131,6 +131,12 @@ ai_work_day_manual_override:
 ai_dispatcher_enabled:
   name: "AI Dispatcher - Enabled"
   icon: mdi:head-cog
+# For the conversation agent "Fronkensteen Dispatcher" (remotes and other
+# devices). On: Home Assistant carries out the commands it understands itself,
+# without an agent. Off: every question goes to the persona on duty.
+ai_dispatcher_local_first:
+  name: "AI Dispatcher - Simple Commands Without Agent"
+  icon: mdi:flash-outline
 ai_keyword_manual:
   name: "Mark as Manual (sticky)"
   icon: mdi:pin

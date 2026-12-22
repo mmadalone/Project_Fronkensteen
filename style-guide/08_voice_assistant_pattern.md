@@ -969,9 +969,20 @@ Every blueprint that calls `conversation.process` **MUST** prefix the `text:` fi
 
 **Established prefixes:** `[NOTIFICATION]`, `[REMINDER — ...]`, `[ALARM — ...]`, `[BEDTIME — ...]`, `[ESCALATION — ...]`, `[BRIEFING]` (`proactive_briefing.py`), `[EMAIL ALERT]` (`email_promote.py`). The exact label after `[` doesn't matter — the convention is that programmatic calls start with `[` and real voice commands never do.
 
-**Pyscript too.** The rule covers every `conversation.process` call, including `hass.services.async_call("conversation", "process", ...)` in pyscript. Add the marker at the call site, after any user-configured prompt is rendered, so a prompt supplied by a blueprint input carries it too. Missed until 2026-12-06: `proactive_briefing.py` had no marker, so every on-demand briefing was spoken twice, once by the dispatched agent and once more by whichever agent the reroute picked. `email_promote.py` had the same gap. A new label leaves other code alone: `conversation_sensor.py` skips only `[BANTER`, `[INTERNAL` and `[NOTIFICATION`, so reusing one of those would also stop the reply from being stored and from triggering reactive banter.
+**Pyscript too.** The rule covers every `conversation.process` call, including `hass.services.async_call("conversation", "process", ...)` in pyscript. Add the marker at the call site, after any user-configured prompt is rendered, so a prompt supplied by a blueprint input carries it too. Missed until 2026-12-06: `proactive_briefing.py` had no marker, so every on-demand briefing was spoken twice, once by the dispatched agent and once more by whichever agent the reroute picked. `email_promote.py` had the same gap. A new label leaves other code alone: `conversation_sensor.py` skips only the markers in its own list (`[BANTER`, `[INTERNAL`, `[NOTIFICATION`, `[MUSIC ANNOUNCE`, `[BEDTIME`, `[ALARM`, `[GREETING`, `[REMINDER`, `[HANDOFF`, `[ESCALATION`), so reusing one of those would also stop the reply from being stored and from triggering reactive banter.
 
-**Why this matters:** The `assist_tts_reroute` blueprint (v1.2.1+) triggers on `eoc_finished` events from ALL `conversation.process` calls — not just the target device. It filters programmatic calls by checking `user_input.text.startswith('[')`. Without the prefix, every blueprint LLM call would be re-processed by the reroute (double LLM + double TTS + double speaker playback).
+**Why this matters:** `conversation_sensor.py` recognises programmatic calls by this prefix: a list of known markers is not stored and starts no banter, and a goodbye in any text that starts with `[` doesn't end a session. The `assist_tts_reroute` blueprint doesn't speak answers to questions that start with `[`. Up to v1.4.0 that blueprint listened to the `eoc_finished` events of ALL `conversation.process` calls and asked every question again, so a missing prefix meant double LLM, double TTS and double playback. Installations with the older blueprint still depend on it.
+
+#### Pattern 7c: One Question = One Agent (AP-103)
+
+A device without a usable speaker (Unfolded Circle Remote 3) gets the persona on duty through the conversation agent **Fronkensteen Dispatcher** (`custom_components/project_fronkensteen/conversation.py`), not by asking the question again.
+
+1. The device's assistant uses `conversation.fronkensteen_dispatcher`, with "Prefer handling commands locally" off.
+2. The agent calls `pyscript.agent_dispatch` and passes the question to that one agent with `conversation.async_converse()`, as Home Assistant's own pipeline does.
+3. It fires `project_fronkensteen_answer` with question, answer, agent and voice.
+4. `assist_tts_reroute.yaml` speaks that answer.
+
+The agent must never be a persona itself: `agent_dispatcher.py` skips assistants that use it, and the agent falls back to Home Assistant's own agent when it's named anyway.
 
 #### Pattern 8: No Blueprint-Level Ducking (MANDATORY — delegate to infrastructure)
 

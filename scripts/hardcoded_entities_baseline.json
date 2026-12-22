@@ -22,11 +22,6 @@
     "person.jessica",
     "person.miquel"
   ],
-  "packages/ai_identity.yaml": [
-    "device_tracker.madoppo",
-    "device_tracker.oppo_a60",
-    "device_tracker.redmi_note_14"
-  ],
   "pyscript/calendar_promote.py": [
     "calendar.birthdays",
     "calendar.holidays_in_spain"

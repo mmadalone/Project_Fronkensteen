@@ -16,7 +16,7 @@ Note: This package file contains only comments after helper consolidation. All e
 |---|---|---|
 | `sensor.ai_duck_manager_status` | sensor (pyscript) | Duck manager status: last_duck_source, last_duck_detail, last_duck_duration_s, last_duck_time, last_duck_sessions |
 | `input_boolean.ai_duck_guard_enabled` | input_boolean | Global duck guard toggle |
-| `input_boolean.ai_ducking_flag` | input_boolean | Active ducking state flag |
+| `sensor.ai_ducking_flag` | sensor | Active ducking state flag |
 | `input_boolean.ai_duck_manager_enabled` | input_boolean | Duck manager master toggle |
 | `input_boolean.ai_duck_allow_manual_override` | input_boolean | Allow manual volume override during ducking |
 | `input_select.ai_duck_behavior` | input_select | Duck behavior mode selector |
@@ -25,9 +25,9 @@ Note: This package file contains only comments after helper consolidation. All e
 | `input_number.ai_duck_default_volume` | input_number | Default volume level |
 | `input_number.ai_duck_volume` | input_number | Target volume during ducking |
 | `input_number.ai_duck_announce_volume` | input_number | Speaker boost volume during voice events |
-| `input_number.ai_duck_restore_delay` | input_number | Delay before volume restore |
-| `input_number.ai_duck_restore_timeout` | input_number | Restore timeout |
-| `input_number.ai_duck_post_buffer` | input_number | Post-duck buffer time |
+| `input_number.ai_duck_restore_delay` | input_number | Delay before volume restore, restore mode `fixed` (conversations with a voice satellite) |
+| `input_number.ai_duck_restore_timeout` | input_number | Longest wait for the announcement players, restore mode `dynamic` (conversations with a voice satellite) |
+| `input_number.ai_duck_post_buffer` | input_number | Pause after the announcement players stop, before volumes come back (conversations with a voice satellite) |
 | `entity_config.yaml: duck.group` | config | Media players to duck (moved from input_text) |
 | `entity_config.yaml: duck.announcement_players` | config | Announcement player entities |
 | `entity_config.yaml: duck.satellites` | config | Assist satellite entities that trigger ducking |

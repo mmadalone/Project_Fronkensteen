@@ -2,21 +2,21 @@
 # AI System Recovery — self-healing engine helpers and fallback alerting
 # =============================================================================
 # Sensor owned by: pyscript/system_recovery.py (NOT a template sensor)
-# State:  idle / recovering / exhausted / error
-# Attrs:  active_recoveries, circuit_broken, total_attempts_1h
+# State:  idle / recovering / exhausted
+# Attrs:  active_recoveries, circuit_broken, total_attempts_1h,
+#         last_category, last_result, last_result_at
 #
 # Helpers:
 #   - helpers_input_boolean.yaml: ai_system_recovery_enabled
 #   - helpers_input_number.yaml:  ai_recovery_max_retries_per_hour,
 #                                  ai_recovery_base_backoff_seconds
-#   - helpers_input_text.yaml:    ai_recovery_pending_category
 #
 # Events:
-#   - ai_health_transition       (consumed from system_health.py)
 #   - ai_health_category_degraded (consumed from system_health.py)
-#   - ai_recovery_completed       (fired on success)
-#   - ai_recovery_exhausted       (fired when circuit breaker opens)
-#   - ai_recovery_alert           (fired for alert-only categories)
+#   - ai_recovery_completed       (fired when the health check is back at 1.0)
+#   - ai_recovery_exhausted       (fired when the repairs didn't help)
+#   - ai_recovery_alert           (fired when there is nothing to repair it with)
+#     The last two carry category, also, attempts, grade, problem and advice.
 #   - ai_tts_queue_stuck          (consumed from tts_queue.py)
 #   - ai_memory_mode_changed      (consumed from memory.py)
 #
@@ -29,27 +29,41 @@
 # =============================================================================
 
 automation:
-  # Fallback alert — fires even if no blueprint instance is configured
+  # Fallback alert — fires even if no blueprint instance is configured.
+  # Same notification ID as the system_recovery_alert blueprint, so one failure
+  # shows one notification.
   - alias: "AI Recovery — Exhausted Fallback Alert"
     id: ai_recovery_exhausted_fallback
+    mode: queued
+    max: 10
     triggers:
       - trigger: event
         event_type: ai_recovery_exhausted
+      - trigger: event
+        event_type: ai_recovery_alert
     conditions: []
     actions:
       - action: persistent_notification.create
         data:
-          title: "AI Recovery: {{ trigger.event.data.category }} Exhausted"
+          title: "AI self-repair: {{ trigger.event.data.category | default('unknown') | replace('_', ' ') }}"
           message: >-
-            Recovery attempts for **{{ trigger.event.data.category }}** exhausted
-            ({{ trigger.event.data.attempts | default('?') }} attempts in the last hour).
-            Grade: {{ trigger.event.data.grade | default('?') }}.
-            Manual intervention required.
-          notification_id: "ai_recovery_exhausted_{{ trigger.event.data.category }}"
+            **What's wrong:** {{ trigger.event.data.problem | default('no details', true) }}
 
-  # Clear exhausted notification when category recovers
+
+            **What to do:** {{ trigger.event.data.advice | default('Look in the Home Assistant log.', true) }}
+
+
+            {% set n = trigger.event.data.attempts | default(0) | int(0) %}
+            {{ 'Self-repair tried ' ~ n ~ (' time' if n == 1 else ' times') ~ ' in the last hour.' if n > 0
+               else "Self-repair can't fix this kind of fault." }}
+          notification_id: "ai_recovery_alert_{{ trigger.event.data.category }}"
+
+  # Clear the notification when the category works again. One repair can
+  # complete several categories at the same moment, hence queued.
   - alias: "AI Recovery — Category Recovered"
     id: ai_recovery_category_recovered
+    mode: queued
+    max: 10
     triggers:
       - trigger: event
         event_type: ai_recovery_completed

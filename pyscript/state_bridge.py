@@ -21,6 +21,7 @@ Also publishes, for YAML templates, which cannot read entity_config.yaml:
   sensor.ai_media_map       now_playing_sensors from entity_config.yaml
 """
 
+import asyncio
 import json as _json  # noqa: F811 — shadow-safe alias
 from datetime import datetime  # noqa: F811 — for budget state timestamps
 
@@ -80,6 +81,39 @@ def _write_last_satellite(entity_id):
     _os.replace(tmp, "/config/pyscript/last_satellite.json")
 
 
+# ── Saved Satellite Assistants (budget fallback) ──────────────────────────────
+# budget_fallback.yaml keeps each satellite's previous assistant as an attribute
+# of this sensor, named after the satellite's select entity. A fallback can last
+# for weeks, so the entries must survive a restart. The file name matches the
+# *_state.json pattern that the repo sync and .gitignore leave out.
+_SAVED_PIPELINES = "sensor.ai_budget_saved_pipelines"
+
+
+@pyscript_executor  # noqa: F821
+def _read_saved_pipelines():
+    """Read the saved assistants — native Python, file I/O allowed (AP-55)."""
+    import json as _json
+    try:
+        with open("/config/pyscript/budget_pipelines_state.json", "r") as f:
+            data = _json.load(f)
+    except (FileNotFoundError, ValueError, OSError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if k.startswith("select.") and v}
+
+
+@pyscript_executor  # noqa: F821
+def _write_saved_pipelines(saved):
+    """Write the saved assistants atomically — native Python."""
+    import json as _json
+    import os as _os
+    tmp = "/config/pyscript/budget_pipelines_state.json.tmp"
+    with open(tmp, "w") as f:
+        f.write(_json.dumps(saved))
+    _os.replace(tmp, "/config/pyscript/budget_pipelines_state.json")
+
+
 # ── Budget Entity Lists ───────────────────────────────────────────────────────
 
 _BUDGET_COUNTER_ENTITIES = [
@@ -128,7 +162,7 @@ _STARTUP_SENSORS = [
     ("sensor.ai_last_satellite", "", "mdi:satellite-uplink", "AI Last Satellite"),
     ("sensor.ai_escalation_last_outcome", "", "mdi:shield-alert", "AI Escalation Last Outcome"),
     ("sensor.ai_recovery_pending_category", "", "mdi:wrench-clock", "AI Recovery Pending Category"),
-    ("sensor.ai_budget_saved_pipelines", "{}", "mdi:content-save", "AI Budget Saved Pipelines"),
+    ("sensor.ai_budget_saved_pipelines", "idle", "mdi:content-save", "AI Budget Saved Pipelines"),
     ("sensor.ai_interview_progress", "0/9 complete", "mdi:clipboard-check-outline", "AI Interview Progress"),
     # Session 5 — stale flags + session mutexes (booleans)
     ("sensor.ai_calendar_stale", "off", "mdi:calendar-alert", "AI Calendar Data Stale"),
@@ -420,26 +454,26 @@ def _seed_migrated_sensors():
     # ── Seed all sensors (use restored values for budget entities) ──
     # Restore last-satellite so the first handoff after a reboot is not dropped.
     last_sat = _read_last_satellite() or ""
+    # Restore the assistants that a running budget fallback still has to give back.
+    saved_pipelines = _read_saved_pipelines()
 
     seeded = 0
     for entity_id, default, icon, fname in _STARTUP_SENSORS:
         restored_val = budget_counters.get(entity_id)
         if entity_id == "sensor.ai_last_satellite" and last_sat:
             restored_val = last_sat
+        attrs = {"icon": icon, "friendly_name": fname}
+        if entity_id == _SAVED_PIPELINES and saved_pipelines:
+            restored_val = "active"
+            attrs.update(saved_pipelines)
         seed_val = str(restored_val) if restored_val is not None else default
         try:
             current = state.get(entity_id)  # noqa: F821
             if current in (None, "unknown", "unavailable"):
-                state.set(  # noqa: F821
-                    entity_id, seed_val,
-                    new_attributes={"icon": icon, "friendly_name": fname},
-                )
+                state.set(entity_id, seed_val, new_attributes=attrs)  # noqa: F821
                 seeded += 1
         except Exception:
-            state.set(  # noqa: F821
-                entity_id, seed_val,
-                new_attributes={"icon": icon, "friendly_name": fname},
-            )
+            state.set(entity_id, seed_val, new_attributes=attrs)  # noqa: F821
             seeded += 1
     if seeded:
         log.info(f"state_bridge: seeded {seeded} migrated sensors")  # noqa: F821
@@ -541,7 +575,7 @@ async def set_sensor_value(
       attrs_json:
         name: Attributes JSON
         description: >-
-          Optional JSON string of extra attributes to merge.
+          Optional JSON (text or object) of extra attributes to merge.
           Existing attributes are preserved; only keys present in the
           JSON are overwritten.
         required: false
@@ -579,7 +613,8 @@ async def set_sensor_value(
 
     if attrs_json:
         try:
-            new_attrs = _json.loads(attrs_json)
+            # HA turns a template that outputs JSON into an object before the call.
+            new_attrs = attrs_json if isinstance(attrs_json, dict) else _json.loads(attrs_json)
             if isinstance(new_attrs, dict):
                 existing_attrs.update(new_attrs)
             else:
@@ -690,3 +725,23 @@ def _persist_last_satellite(**kwargs):
     val = kwargs.get("value")
     if val and val not in ("unknown", "unavailable", ""):
         _write_last_satellite(val)
+
+
+@state_trigger("sensor.ai_budget_saved_pipelines.*")  # noqa: F821
+async def _persist_saved_pipelines(**kwargs):
+    """Mirror the saved assistants to disk so they survive a restart.
+
+    Satellites save within a millisecond of each other: wait briefly and let
+    only the last run write, so two writes never share the temporary file.
+    """
+    task.unique("state_bridge_saved_pipelines")  # noqa: F821
+    await asyncio.sleep(0.5)
+    try:
+        attrs = state.getattr(_SAVED_PIPELINES)  # noqa: F821
+    except Exception:
+        attrs = None
+    if attrs is None:
+        return  # the sensor is gone, not empty: keep the file
+    _write_saved_pipelines(
+        {k: attrs[k] for k in attrs if k.startswith("select.") and attrs[k]}
+    )

@@ -1,0 +1,1610 @@
+# =============================================================================
+# Coffee Ready (v1.4.0)
+# =============================================================================
+# Switches the coffee machine on on a schedule, and announces when a brew has
+# finished — on the voice satellite in the room you're in (presence routing),
+# else the no-presence speaker, else a phone push.
+#
+# Brew detection comes from a "brewing" binary_sensor that turns on only after
+# the heater has run continuously for a minimum time, and turns off when the
+# brew ends. See template.yaml "Coffee Brewing" for the reference sensor built
+# from a smart-plug power reading.
+#
+# Presence semantics match notification_follow_me: presence_sensors[N] maps to
+# target_satellites[N], first active wins.
+# =============================================================================
+
+blueprint:
+  name: "Coffee Ready (v1.4.0)"
+  author: madalone
+  description: >
+    # Coffee Ready
+
+    Turns the coffee machine on at a set time and day(s), then tells you when
+    the coffee is done — on the speaker in the room you're in.
+
+    - **Detection:** pick a "brewing" binary sensor. Its on → off transition
+      is "coffee's done".
+
+    - **Routing:** presence sensors paired with satellites (first active wins),
+      then the no-presence speaker, then a phone push or silence.
+
+    - **Wording:** an in-character LLM line from a Voice Assistant pipeline
+      (default) or a fixed template, with automatic fallback to the fixed text.
+
+    - **Quiet hours:** a coffee that is done in quiet hours can be pushed to
+      your phone, ignored, or announced as soon as quiet hours end (⑦).
+
+    - **Switch off afterwards:** optionally switches the plug off some time
+      after the coffee is done (⑧).
+
+    - **Script first:** optionally runs your scripts first, for example a
+      power cycle of speakers that go to standby: before the announcement
+      (which waits for them), at the scheduled switch-on, or both (⑨).
+
+    Tokens usable in the prompts, the fixed texts and the push text:
+    `{time}` brew-finished time, `{minutes}` minutes since then, `{room}` the
+    room it's announced in, `{speaker}` the speaker's name, `{persona}` the
+    agent's name.
+
+    Run the automation manually to test the announcement path.
+
+  domain: automation
+  homeassistant:
+    min_version: "2024.10.0"
+
+  input:
+    # =========================================================================
+    # ① SCHEDULE
+    # =========================================================================
+    schedule:
+      name: "① Schedule"
+      icon: mdi:clock-outline
+      input:
+        coffee_switch:
+          name: Coffee machine switch
+          description: The switch or smart plug that powers the coffee machine.
+          selector:
+            entity:
+              filter:
+                - domain: switch
+
+        schedule_enabled:
+          name: Switch it on on a schedule
+          description: >-
+            Off = this automation only announces; something else (or you)
+            turns the machine on.
+          default: true
+          selector:
+            boolean: {}
+
+        schedule_time:
+          name: Switch-on time
+          default: "06:45:00"
+          selector:
+            time: {}
+
+        schedule_weekdays:
+          name: Switch-on days
+          default: [mon, tue, wed, thu, fri]
+          selector:
+            select:
+              multiple: true
+              options:
+                - { label: Monday, value: mon }
+                - { label: Tuesday, value: tue }
+                - { label: Wednesday, value: wed }
+                - { label: Thursday, value: thu }
+                - { label: Friday, value: fri }
+                - { label: Saturday, value: sat }
+                - { label: Sunday, value: sun }
+
+        required_persons:
+          name: Only when one of these people is home
+          description: >-
+            Optional. The scheduled switch-on is skipped when none of them is
+            home. Empty = no check.
+          default: []
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: person
+
+        skip_if_on:
+          name: Skip the switch-on if it's already on
+          default: false
+          selector:
+            boolean: {}
+
+        enable_toggle:
+          name: Master enable (input_boolean)
+          description: >-
+            Optional. When set, the whole automation (schedule and
+            announcement) only runs while this helper is on.
+          default: ""
+          selector:
+            entity:
+              filter:
+                - domain: input_boolean
+
+    # =========================================================================
+    # ② DETECTION
+    # =========================================================================
+    detection:
+      name: "② Brew detection"
+      icon: mdi:coffee-maker-outline
+      input:
+        brew_sensor:
+          name: Brewing sensor
+          description: >-
+            Binary sensor that is on while a brew is running. Its on → off
+            transition triggers the announcement (unknown/unavailable
+            transitions are ignored).
+          selector:
+            entity:
+              filter:
+                - domain: binary_sensor
+
+        announce_scope:
+          name: Which brews to announce
+          default: every
+          selector:
+            select:
+              options:
+                - label: "Every brew"
+                  value: every
+                - label: "Only brews finishing within the window after the scheduled switch-on"
+                  value: scheduled_window
+
+        scheduled_window_minutes:
+          name: Window after the scheduled switch-on (minutes)
+          description: >-
+            Only used by the "scheduled window" scope above, and by "Only
+            after the scheduled switch-on" in ⑧.
+          default: 120
+          selector:
+            number:
+              min: 5
+              max: 720
+              step: 5
+              unit_of_measurement: min
+              mode: box
+
+    # =========================================================================
+    # ③ PRESENCE ROUTING
+    # =========================================================================
+    presence_routing:
+      name: "③ Presence routing"
+      icon: mdi:account-search
+      description: >-
+        Presence sensors and their paired speakers. Lists must be the same
+        length — sensor N maps to speaker N, first active sensor wins.
+      collapsed: true
+      input:
+        presence_sensors:
+          name: Presence sensors (priority order, first = highest)
+          default: []
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: binary_sensor
+
+        target_satellites:
+          name: Speakers (paired with the presence sensors above)
+          default: []
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: media_player
+
+        presence_status_entity:
+          name: House presence-status sensor
+          description: >-
+            Sensor whose state is on when the house's presence sensors are
+            down, with `someone_home` and `available_speaker` attributes
+            (Project Fronkensteen's AI Presence Degraded). Used for the
+            house-wide no-presence speaker and the "house" down threshold.
+            Empty = no house-wide fallback.
+          default: binary_sensor.ai_presence_degraded
+          selector:
+            entity:
+              filter:
+                - domain: binary_sensor
+
+        no_presence_speaker:
+          name: No-presence speaker
+          description: >-
+            Speaker used when no presence sensor sees anyone, or presence is
+            down. Empty = the house-wide one (from the status sensor above).
+          default: ""
+          selector:
+            entity:
+              filter:
+                - domain: media_player
+
+        no_presence_mode:
+          name: No-presence speaker — when to use it
+          default: home
+          selector:
+            select:
+              options:
+                - label: "Only when someone is home"
+                  value: home
+                - label: "Also when nobody is home"
+                  value: always
+                - label: "Never (use the fallback below)"
+                  value: never
+
+        presence_down_threshold:
+          name: Presence sensors down threshold
+          description: >-
+            When this many of THIS automation's presence sensors are
+            unavailable, the room scan is skipped and the no-presence speaker
+            is used. "house" follows the house status sensor; "all", or type
+            a number.
+          default: house
+          selector:
+            select:
+              custom_value: true
+              options:
+                - label: "Use the house-wide setting"
+                  value: house
+                - label: "All of this automation's presence sensors"
+                  value: all
+
+        fallback_mode:
+          name: No-speaker fallback
+          description: >-
+            When no speaker could be resolved: send the phone push (needs a
+            notify service in ⑥) or drop it.
+          default: mobile_push
+          selector:
+            select:
+              options:
+                - label: "Send phone push"
+                  value: mobile_push
+                - label: "Drop silently"
+                  value: silent
+
+    # =========================================================================
+    # ④ MESSAGE
+    # =========================================================================
+    message:
+      name: "④ Message"
+      icon: mdi:message-text
+      collapsed: true
+      input:
+        message_mode:
+          name: Wording
+          default: llm
+          selector:
+            select:
+              options:
+                - label: "LLM agent, in character"
+                  value: llm
+                - label: "Fixed text"
+                  value: fixed
+
+        voice_assistant:
+          name: Voice Assistant (pipeline name)
+          description: >-
+            Assist pipeline whose agent writes the line and whose TTS voice
+            speaks it (e.g. "Rick"). Resolved via pyscript.agent_dispatch.
+            Also supplies the voice in fixed mode. Empty = no agent (fixed
+            text) and the voice override / queue default voice.
+          default: ""
+          selector:
+            text: {}
+
+        use_dispatcher:
+          name: Let the agent dispatcher pick the persona
+          description: >-
+            When on (and the dispatcher toggle below is on), the dispatcher's
+            choice overrides the pipeline above.
+          default: false
+          selector:
+            boolean: {}
+
+        dispatcher_toggle:
+          name: Dispatcher enabled helper
+          default: input_boolean.ai_dispatcher_enabled
+          selector:
+            entity:
+              filter:
+                - domain: input_boolean
+
+        dispatch_intent:
+          name: Dispatcher intent text
+          default: "coffee ready announcement"
+          selector:
+            text: {}
+
+        llm_prompt:
+          name: LLM prompt
+          description: >-
+            Instructions for the agent. Tokens: {time} {minutes} {room}
+            {speaker} {persona}.
+          default: >-
+            The coffee machine just finished brewing at {time}. Tell me my
+            coffee is ready, in one short sentence, fully in character. Speak
+            directly to me. No emojis, no stage directions, no questions.
+          selector:
+            text:
+              multiline: true
+
+        context_entities:
+          name: Extra context entities for the LLM
+          description: Optional. Their current states are added to the prompt.
+          default: []
+          selector:
+            entity:
+              multiple: true
+
+        max_chars:
+          name: Max announcement length (characters)
+          description: Longer LLM replies are truncated at a sentence boundary.
+          default: 300
+          selector:
+            number:
+              min: 50
+              max: 1000
+              step: 10
+              mode: box
+
+        fixed_message:
+          name: Fixed text
+          description: >-
+            Used in fixed mode, and as the fallback when the LLM fails.
+            Tokens: {time} {room} {speaker} {persona}.
+          default: "Your coffee is ready."
+          selector:
+            text: {}
+
+    # =========================================================================
+    # ⑤ TTS
+    # =========================================================================
+    tts:
+      name: "⑤ Speech"
+      icon: mdi:account-voice
+      collapsed: true
+      input:
+        tts_delivery:
+          name: Delivery
+          default: queue
+          selector:
+            select:
+              options:
+                - label: "Project Fronkensteen TTS queue (pyscript.tts_queue_speak)"
+                  value: queue
+                - label: "Plain tts.speak"
+                  value: tts_speak
+
+        voice_override:
+          name: TTS engine override
+          description: Empty = the pipeline's TTS engine.
+          default: ""
+          selector:
+            entity:
+              filter:
+                - domain: tts
+
+        fallback_tts_engine:
+          name: Fallback TTS engine
+          description: >-
+            Used when neither the override nor the pipeline gives a TTS
+            engine (e.g. the pipeline is missing). Empty = the helper below.
+          default: ""
+          selector:
+            entity:
+              filter:
+                - domain: tts
+
+        fallback_voice_helper:
+          name: Fallback TTS engine helper (input_text)
+          description: >-
+            Last resort: an input_text holding a tts.* entity id (the house
+            default voice). Empty or not a tts entity = no speech, and the
+            push fallback applies.
+          default: input_text.ai_default_tts_voice
+          selector:
+            entity:
+              filter:
+                - domain: input_text
+
+        voice_id_override:
+          name: TTS voice override
+          description: Empty = the pipeline's voice.
+          default: ""
+          selector:
+            text: {}
+
+        tts_priority:
+          name: Queue priority
+          description: "0 emergency · 1 alert · 2 normal · 3 low · 4 ambient"
+          default: 2
+          selector:
+            number:
+              min: 0
+              max: 4
+              step: 1
+              mode: slider
+
+        message_max_age:
+          name: Too old after (minutes)
+          description: >-
+            An announcement that has to wait, for example while somebody is on
+            the phone, is dropped when it is older than this. "Use the
+            house-wide setting" follows the AI TTS Too Old After helper;
+            alerts (priority 0 and 1) are then never too old. Pick a value or
+            type a number of minutes.
+          default: "5"
+          selector:
+            select:
+              custom_value: true
+              options:
+                - label: "Use the house-wide setting"
+                  value: house
+                - label: "5 minutes"
+                  value: "5"
+                - label: "15 minutes"
+                  value: "15"
+                - label: "30 minutes"
+                  value: "30"
+                - label: "60 minutes"
+                  value: "60"
+                - label: "Never too old"
+                  value: "0"
+
+        tts_volume:
+          name: Volume
+          description: 0 = leave the speaker's volume alone.
+          default: 0
+          selector:
+            number:
+              min: 0
+              max: 1
+              step: 0.05
+              mode: slider
+
+        restore_volume:
+          name: Restore volume afterwards
+          default: false
+          selector:
+            boolean: {}
+
+        volume_restore_delay:
+          name: Volume restore delay (s)
+          default: 8
+          selector:
+            number:
+              min: 0
+              max: 60
+              step: 1
+              mode: box
+
+        tts_announce:
+          name: Announce mode (play over media)
+          default: true
+          selector:
+            boolean: {}
+
+        tts_duck:
+          name: Duck other media
+          default: true
+          selector:
+            boolean: {}
+
+        chime_path:
+          name: Chime file
+          description: Optional media path played before the speech.
+          default: ""
+          selector:
+            text: {}
+
+        chime_duration_ms:
+          name: Chime duration (ms)
+          default: 0
+          selector:
+            number:
+              min: 0
+              max: 10000
+              step: 100
+              mode: box
+
+        tts_cache:
+          name: Cache strategy
+          default: none
+          selector:
+            select:
+              options: [none, session, daily, static]
+
+    # =========================================================================
+    # ⑥ PHONE PUSH
+    # =========================================================================
+    push:
+      name: "⑥ Phone push"
+      icon: mdi:cellphone-message
+      collapsed: true
+      input:
+        notify_service:
+          name: Notify service
+          description: e.g. notify.mobile_app_myphone. Empty = no push.
+          default: ""
+          selector:
+            text: {}
+
+        push_mode:
+          name: When to push
+          description: >-
+            The no-speaker fallback (③) and quiet hours (⑦) can also send it.
+          default: unspoken
+          selector:
+            select:
+              options:
+                - label: "Always"
+                  value: always
+                - label: "Only when nothing was spoken"
+                  value: unspoken
+                - label: "Never"
+                  value: never
+
+        push_title:
+          name: Push title
+          default: "Coffee"
+          selector:
+            text: {}
+
+        push_message:
+          name: Push text
+          description: >-
+            Tokens: {time} {minutes} {room} {speaker} {persona} {spoken} (the
+            line that was spoken). Empty = the spoken / fixed line.
+          default: ""
+          selector:
+            text: {}
+
+        push_data:
+          name: Extra notify data
+          description: >-
+            Optional `data:` for the notify call, e.g. {"channel": "Coffee",
+            "tag": "coffee"}.
+          default: {}
+          selector:
+            object: {}
+
+    # =========================================================================
+    # ⑦ QUIET HOURS & COOLDOWN
+    # =========================================================================
+    quiet:
+      name: "⑦ Quiet hours & cooldown"
+      icon: mdi:sleep
+      collapsed: true
+      input:
+        quiet_enabled:
+          name: Quiet hours
+          default: false
+          selector:
+            boolean: {}
+
+        quiet_start:
+          name: Quiet from
+          default: "23:00:00"
+          selector:
+            time: {}
+
+        quiet_end:
+          name: Quiet until
+          default: "07:00:00"
+          selector:
+            time: {}
+
+        quiet_action:
+          name: During quiet hours
+          default: push_only
+          selector:
+            select:
+              options:
+                - label: "Push only (no speech)"
+                  value: push_only
+                - label: "Nothing"
+                  value: silent
+                - label: "Wait, and say it when quiet hours end"
+                  value: speak_later
+
+        quiet_push:
+          name: "Waiting: phone push"
+          description: >-
+            Only for "Wait, and say it when quiet hours end". Needs the notify
+            service (⑥).
+          default: now
+          selector:
+            select:
+              options:
+                - label: "Right away, when the coffee is done"
+                  value: now
+                - label: "Together with the speech"
+                  value: with_speech
+                - label: "No push"
+                  value: none
+
+        quiet_max_wait:
+          name: "Waiting: at most (minutes)"
+          description: >-
+            A coffee that is done longer than this before quiet hours end
+            isn't announced any more. 720 covers any night.
+          default: 60
+          selector:
+            number:
+              min: 0
+              max: 720
+              step: 5
+              unit_of_measurement: min
+              mode: box
+
+        quiet_too_long:
+          name: "Waiting: if it would take longer"
+          default: push_only
+          selector:
+            select:
+              options:
+                - label: "Push only, when the coffee is done"
+                  value: push_only
+                - label: "Nothing"
+                  value: silent
+
+        late_prompt:
+          name: "Waiting: LLM prompt"
+          description: >-
+            Used instead of the LLM prompt (④) when the announcement had to
+            wait. Tokens: {time} {minutes} {room} {speaker} {persona}.
+          default: >-
+            The coffee machine finished brewing at {time}, {minutes} minutes
+            ago. You kept quiet until now because it was quiet hours. Tell me
+            my coffee is ready and waiting, in one short sentence, fully in
+            character. Speak directly to me. No emojis, no stage directions,
+            no questions.
+          selector:
+            text:
+              multiline: true
+
+        late_fixed_message:
+          name: "Waiting: fixed text"
+          description: >-
+            Used instead of the fixed text (④) when the announcement had to
+            wait. Same tokens.
+          default: "Your coffee has been ready since {time}."
+          selector:
+            text: {}
+
+        cooldown_minutes:
+          name: Cooldown between announcements (minutes)
+          description: 0 = off. Needs the helper below.
+          default: 0
+          selector:
+            number:
+              min: 0
+              max: 240
+              step: 1
+              mode: box
+
+        cooldown_helper:
+          name: Cooldown timestamp helper (input_datetime, date + time)
+          default: ""
+          selector:
+            entity:
+              filter:
+                - domain: input_datetime
+
+    # =========================================================================
+    # ⑧ SWITCH OFF AFTERWARDS
+    # =========================================================================
+    switch_off:
+      name: "⑧ Switch off afterwards"
+      icon: mdi:power-plug-off-outline
+      collapsed: true
+      input:
+        auto_off_enabled:
+          name: Switch the machine off after the coffee
+          description: >-
+            Switches the coffee machine switch (①) off some time after a
+            coffee is done. A new coffee starts the time again. If you switch
+            it off yourself, the countdown ends.
+          default: false
+          selector:
+            boolean: {}
+
+        auto_off_minutes:
+          name: Minutes after the coffee is done
+          description: >-
+            Longer than your machine keeps the coffee warm. Many machines go
+            on heating when the power comes back, if it was cut while they
+            were still on. At the next scheduled switch-on that can happen
+            without water.
+          default: 45
+          selector:
+            number:
+              min: 1
+              max: 60
+              step: 1
+              unit_of_measurement: min
+              mode: slider
+
+        auto_off_scope:
+          name: After which coffees
+          default: every
+          selector:
+            select:
+              options:
+                - label: "Every coffee"
+                  value: every
+                - label: "Only after the scheduled switch-on"
+                  value: scheduled_window
+
+        auto_off_busy_sensor:
+          name: Heating sensor
+          description: >-
+            Optional. A binary sensor that is on while the machine heats. The
+            switch-off then waits for a pause, and notices a new coffee before
+            the brewing sensor does.
+          default: ""
+          selector:
+            entity:
+              filter:
+                - domain: binary_sensor
+
+        auto_off_timer:
+          name: Timer helper
+          description: >-
+            Optional. With a timer helper (Settings → Devices & services →
+            Helpers, with "Restore" on) the countdown survives a restart, and
+            you can see, extend or cancel it. Its own duration isn't used.
+            Use one timer per machine.
+          default: ""
+          selector:
+            entity:
+              filter:
+                - domain: timer
+
+    # =========================================================================
+    # ⑨ SCRIPT FIRST
+    # =========================================================================
+    script_first:
+      name: "⑨ Script first"
+      icon: mdi:script-text-play-outline
+      collapsed: true
+      input:
+        first_scripts:
+          name: Script(s)
+          description: >-
+            Optional. Scripts to run first, one after another, for example a
+            power cycle of speakers that go to standby. Each gets the variables
+            `speaker` (the speaker it will be said on, empty at the switch-on),
+            `room`, `moment` (`before_speech` or `switch_on`) and `source`
+            (`coffee_ready`); scripts without fields ignore them. Empty:
+            nothing runs.
+          default: []
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: script
+
+        first_scripts_when:
+          name: When
+          description: >-
+            Before the announcement: when a coffee is done (after any wait for
+            quiet hours), only if it will be spoken. The announcement waits
+            until they have finished. At the scheduled switch-on: when ①
+            switches the machine on, not when you switch it on yourself;
+            nothing waits for them. Both: at both moments.
+          default: before_speech
+          selector:
+            select:
+              options:
+                - label: "Before the announcement"
+                  value: before_speech
+                - label: "At the scheduled switch-on"
+                  value: switch_on
+                - label: "Both"
+                  value: both
+
+        first_scripts_pause:
+          name: Start-up pause
+          description: >-
+            Seconds to wait after the scripts have finished, before speaking,
+            so that the speakers are ready. A power cycle that keeps the power
+            off for 60 s already delays the announcement by that much; this
+            comes on top.
+          default: 0
+          selector:
+            number:
+              min: 0
+              max: 300
+              step: 5
+              unit_of_measurement: s
+              mode: slider
+
+        first_scripts_max_wait:
+          name: Longest wait
+          description: >-
+            The announcement waits at most this long for the scripts and the
+            pause together, then it is spoken anyway. The logbook says so.
+          default: 180
+          selector:
+            number:
+              min: 10
+              max: 900
+              step: 10
+              unit_of_measurement: s
+              mode: slider
+
+# Parallel: an announcement that waits for quiet hours to end, or a countdown
+# to the switch-off, must not hold up the scheduled switch-on.
+mode: parallel
+max: 10
+
+triggers:
+  - trigger: time
+    at: !input schedule_time
+    id: schedule
+  - trigger: state
+    entity_id: !input brew_sensor
+    from: "on"
+    to: "off"
+    id: done
+  # ⑧ Switch off afterwards. Triggers of its own, so that the gates and the
+  # waiting of the announcement have no influence on it.
+  - trigger: state
+    enabled: !input auto_off_enabled
+    entity_id: !input brew_sensor
+    from: "on"
+    to: "off"
+    id: off_start
+  - trigger: state
+    enabled: !input auto_off_enabled
+    entity_id: !input brew_sensor
+    to: "on"
+    id: off_cancel
+  - trigger: state
+    enabled: !input auto_off_enabled
+    entity_id: !input coffee_switch
+    to: "off"
+    id: off_cancel
+  - trigger: event
+    enabled: !input auto_off_enabled
+    event_type: timer.finished
+    event_data:
+      entity_id: !input auto_off_timer
+    id: off_now
+
+variables:
+  coffee_switch: !input coffee_switch
+  schedule_enabled: !input schedule_enabled
+  schedule_time: !input schedule_time
+  schedule_weekdays: !input schedule_weekdays
+  required_persons: !input required_persons
+  skip_if_on: !input skip_if_on
+  enable_toggle: !input enable_toggle
+  announce_scope: !input announce_scope
+  scheduled_window_minutes: !input scheduled_window_minutes
+  presence_list: !input presence_sensors
+  satellite_list: !input target_satellites
+  presence_status: !input presence_status_entity
+  _np_instance: !input no_presence_speaker
+  _np_mode: !input no_presence_mode
+  _np_threshold_raw: !input presence_down_threshold
+  fallback_mode: !input fallback_mode
+  message_mode: !input message_mode
+  voice_assistant: !input voice_assistant
+  use_dispatcher: !input use_dispatcher
+  dispatcher_toggle: !input dispatcher_toggle
+  dispatch_intent: !input dispatch_intent
+  llm_prompt: !input llm_prompt
+  context_entities: !input context_entities
+  max_chars: !input max_chars
+  fixed_message: !input fixed_message
+  tts_delivery: !input tts_delivery
+  voice_override: !input voice_override
+  voice_id_override: !input voice_id_override
+  fallback_tts_engine: !input fallback_tts_engine
+  fallback_voice_helper: !input fallback_voice_helper
+  tts_priority: !input tts_priority
+  tts_volume: !input tts_volume
+  restore_volume: !input restore_volume
+  volume_restore_delay: !input volume_restore_delay
+  tts_announce: !input tts_announce
+  tts_duck: !input tts_duck
+  chime_path: !input chime_path
+  chime_duration_ms: !input chime_duration_ms
+  tts_cache: !input tts_cache
+  notify_service: !input notify_service
+  push_mode: !input push_mode
+  push_title: !input push_title
+  push_message: !input push_message
+  push_data: !input push_data
+  quiet_enabled: !input quiet_enabled
+  quiet_start: !input quiet_start
+  quiet_end: !input quiet_end
+  quiet_action: !input quiet_action
+  quiet_push: !input quiet_push
+  quiet_max_wait: !input quiet_max_wait
+  quiet_too_long: !input quiet_too_long
+  late_prompt: !input late_prompt
+  late_fixed_message: !input late_fixed_message
+  brew_sensor: !input brew_sensor
+  auto_off_minutes: !input auto_off_minutes
+  auto_off_scope: !input auto_off_scope
+  auto_off_busy: !input auto_off_busy_sensor
+  auto_off_timer: !input auto_off_timer
+  cooldown_minutes: !input cooldown_minutes
+  cooldown_helper: !input cooldown_helper
+  first_scripts: !input first_scripts
+  first_scripts_when: !input first_scripts_when
+  first_scripts_pause: !input first_scripts_pause
+  first_scripts_max_wait: !input first_scripts_max_wait
+  # Only scripts that exist; one picked script may come as a plain string.
+  _first_list: >-
+    {%- set s = first_scripts | default([], true) -%}
+    {{ ([s] if s is string else s | list) | select('is_state', ['on', 'off']) | list }}
+
+  trigger_id: "{{ trigger.id if (trigger is defined and trigger.id is defined) else 'manual' }}"
+  enabled_ok: >-
+    {{ (enable_toggle | default('', true) | string | length == 0)
+       or is_state(enable_toggle, 'on') }}
+  today_key: "{{ ['mon','tue','wed','thu','fri','sat','sun'][now().weekday()] }}"
+  _np_threshold: >-
+    {%- set r = _np_threshold_raw | default('house', true) | string | trim | lower -%}
+    {%- if r in ['', 'house'] -%}house
+    {%- elif r == 'all' -%}0
+    {%- elif r | int(-1) >= 0 -%}{{ r | int(0) }}
+    {%- else -%}house
+    {%- endif -%}
+
+actions:
+  # ---------------------------------------------------------------------------
+  # 0 · Master enable
+  # ---------------------------------------------------------------------------
+  # A countdown that has started is finished anyway, or the machine stays on.
+  - alias: "0 · Master enable"
+    condition: template
+    value_template: "{{ enabled_ok or trigger_id in ['off_cancel', 'off_now'] }}"
+
+  - choose:
+      # -----------------------------------------------------------------------
+      # A · Scheduled switch-on
+      # -----------------------------------------------------------------------
+      - alias: "A · Scheduled switch-on"
+        conditions:
+          - condition: template
+            value_template: "{{ trigger_id == 'schedule' }}"
+        sequence:
+          - alias: "A1 · Schedule gates (enabled, day, people, already on)"
+            condition: template
+            value_template: >-
+              {%- set persons = required_persons | default([], true) -%}
+              {%- set someone = persons | length == 0
+                   or (expand(persons) | selectattr('state', 'eq', 'home') | list | count > 0) -%}
+              {{ schedule_enabled | bool(true)
+                 and today_key in (schedule_weekdays | default([], true))
+                 and someone
+                 and not (skip_if_on | bool(false) and is_state(coffee_switch, 'on')) }}
+          - alias: "A2 · Switch the coffee machine on"
+            action: switch.turn_on
+            target:
+              entity_id: "{{ coffee_switch }}"
+          - alias: "A3 · Script first, at the switch-on (⑨): one after another"
+            if:
+              - condition: template
+                value_template: "{{ _first_list | count > 0 and first_scripts_when in ['switch_on', 'both'] }}"
+            then:
+              - variables:
+                  _first_deadline: "{{ as_timestamp(now()) + (first_scripts_max_wait | float(180)) }}"
+              - repeat:
+                  for_each: "{{ _first_list }}"
+                  sequence:
+                    - variables:
+                        _s_ts: "{{ as_timestamp(now()) }}"
+                        _s_was_on: "{{ is_state(repeat.item, 'on') }}"
+                    - action: script.turn_on
+                      continue_on_error: true
+                      target:
+                        entity_id: "{{ repeat.item }}"
+                      data:
+                        variables:
+                          speaker: ""
+                          room: ""
+                          moment: switch_on
+                          source: coffee_ready
+                    - wait_template: >-
+                        {{ is_state(repeat.item, 'off')
+                           and (_s_was_on or as_timestamp(state_attr(repeat.item, 'last_triggered'), 0) >= _s_ts) }}
+                      timeout:
+                        seconds: "{{ [_first_deadline - as_timestamp(now()), 0] | max }}"
+                      continue_on_timeout: true
+
+      # -----------------------------------------------------------------------
+      # C · Switch off afterwards: a new coffee or the plug's own "off" ends the
+      #     countdown. "Unavailable" doesn't: that's only a lost connection.
+      # -----------------------------------------------------------------------
+      - alias: "C0 · Countdown no longer needed"
+        conditions:
+          - condition: template
+            value_template: "{{ trigger_id == 'off_cancel' }}"
+        sequence:
+          - if:
+              - condition: template
+                value_template: >-
+                  {{ auto_off_timer | default('', true) | string | length > 0
+                     and states(auto_off_timer) in ['active', 'paused'] }}
+            then:
+              - action: timer.cancel
+                continue_on_error: true
+                target:
+                  entity_id: "{{ auto_off_timer }}"
+
+      - alias: "C · Switch off afterwards"
+        conditions:
+          - condition: template
+            value_template: "{{ trigger_id in ['off_start', 'off_now'] }}"
+        sequence:
+          - alias: "C1 · Coffee done: start the countdown"
+            if:
+              - condition: template
+                value_template: "{{ trigger_id == 'off_start' }}"
+            then:
+              # An `if` with `stop`: a plain condition in here would only end
+              # this block, and the plug would be switched off at once.
+              - alias: "C1a · Plug off already, or not one of the coffees to switch off after"
+                if:
+                  - condition: template
+                    value_template: >-
+                      {%- set mins = (now() - today_at(schedule_time)).total_seconds() / 60 -%}
+                      {{ is_state(coffee_switch, 'off')
+                         or (auto_off_scope == 'scheduled_window'
+                             and not (today_key in (schedule_weekdays | default([], true))
+                                      and 0 <= mins <= (scheduled_window_minutes | float(120)))) }}
+                then:
+                  - stop: "No switch-off for this one"
+              - alias: "C1b · With a timer helper: it counts, and calls back"
+                if:
+                  - condition: template
+                    value_template: "{{ auto_off_timer | default('', true) | string | length > 0 }}"
+                then:
+                  - action: timer.start
+                    target:
+                      entity_id: "{{ auto_off_timer }}"
+                    data:
+                      duration: "{{ (auto_off_minutes | float(45) * 60) | int }}"
+                  - stop: "The timer helper is counting"
+              - alias: "C1c · Without one: count here"
+                wait_for_trigger:
+                  - trigger: state
+                    entity_id: !input brew_sensor
+                    to: "on"
+                  - trigger: state
+                    entity_id: !input coffee_switch
+                    to: "off"
+                timeout:
+                  seconds: "{{ (auto_off_minutes | float(45) * 60) | int }}"
+                continue_on_timeout: true
+              - if:
+                  - condition: template
+                    value_template: "{{ wait.trigger is not none }}"
+                then:
+                  - stop: "A new coffee, or switched off already"
+
+          - alias: "C2 · Not in the middle of heating"
+            if:
+              - condition: template
+                value_template: "{{ auto_off_busy | default('', true) | string | length > 0 }}"
+            then:
+              - wait_template: >-
+                  {{ not is_state(auto_off_busy, 'on') or is_state(brew_sensor, 'on')
+                     or is_state(coffee_switch, 'off') }}
+                timeout: "00:10:00"
+                continue_on_timeout: true
+          - if:
+              - condition: template
+                value_template: "{{ is_state(brew_sensor, 'on') or is_state(coffee_switch, 'off') }}"
+            then:
+              - stop: "A new coffee (its end starts a new countdown), or switched off already"
+
+          # A smart plug can be unreachable for a moment: wait, and check that
+          # it really switched.
+          - alias: "C3 · Switch off, three tries"
+            repeat:
+              sequence:
+                - wait_template: "{{ states(coffee_switch) in ['on', 'off'] }}"
+                  timeout: "00:05:00"
+                  continue_on_timeout: true
+                - action: switch.turn_off
+                  continue_on_error: true
+                  target:
+                    entity_id: "{{ coffee_switch }}"
+                - wait_template: "{{ is_state(coffee_switch, 'off') }}"
+                  timeout: "00:00:10"
+                  continue_on_timeout: true
+              until:
+                - condition: template
+                  value_template: "{{ is_state(coffee_switch, 'off') or repeat.index >= 3 }}"
+          - alias: "C4 · Logbook"
+            action: logbook.log
+            continue_on_error: true
+            data:
+              name: "Coffee Ready"
+              message: >-
+                {{ 'switched the machine off' if is_state(coffee_switch, 'off') else 'could NOT switch the machine off' }},
+                {{ auto_off_minutes | int(45) }} min after the coffee
+                (done at {{ as_timestamp(states[brew_sensor].last_changed) | timestamp_custom('%H:%M') }})
+              entity_id: "{{ coffee_switch }}"
+
+    # -------------------------------------------------------------------------
+    # B · Brew done (or manual run) → announce
+    # -------------------------------------------------------------------------
+    default:
+      - alias: "B1 · Scope and cooldown gates"
+        variables:
+          in_window: >-
+            {%- if announce_scope != 'scheduled_window' or trigger_id == 'manual' -%}{{ true }}
+            {%- else -%}
+              {%- set start = today_at(schedule_time) -%}
+              {%- set mins = (now() - start).total_seconds() / 60 -%}
+              {{ today_key in (schedule_weekdays | default([], true))
+                 and 0 <= mins <= (scheduled_window_minutes | float(120)) }}
+            {%- endif -%}
+          cooldown_ok: >-
+            {%- set h = cooldown_helper | default('', true) | string -%}
+            {%- set cd = cooldown_minutes | float(0) -%}
+            {%- if cd <= 0 or h == '' or not has_value(h) or trigger_id == 'manual' -%}{{ true }}
+            {%- else -%}
+              {{ (as_timestamp(now()) - as_timestamp(states(h), 0)) >= cd * 60 }}
+            {%- endif -%}
+      - condition: template
+        value_template: "{{ in_window and cooldown_ok }}"
+
+      - alias: "B2 · Quiet hours"
+        variables:
+          finished_ts: "{{ as_timestamp(now()) }}"
+          finished_at: "{{ now().strftime('%H:%M') }}"
+          in_quiet: >-
+            {%- if not (quiet_enabled | bool(false)) -%}{{ false }}
+            {%- else -%}
+              {%- set n = now().strftime('%H:%M:%S') -%}
+              {%- set s = quiet_start | string -%}
+              {%- set e = quiet_end | string -%}
+              {%- if s <= e -%}{{ s <= n < e }}
+              {%- else -%}{{ n >= s or n < e }}
+              {%- endif -%}
+            {%- endif -%}
+          quiet_seconds_left: >-
+            {%- if not in_quiet -%}0
+            {%- else -%}
+              {%- set e = today_at(quiet_end) -%}
+              {%- set e = e if e > now() else e + timedelta(days=1) -%}
+              {{ (e - now()).total_seconds() | round(0, 'ceil') | int }}
+            {%- endif -%}
+          waits: >-
+            {{ in_quiet and quiet_action == 'speak_later'
+               and quiet_seconds_left | int(0) <= quiet_max_wait | float(60) * 60 }}
+          speech_allowed: "{{ not in_quiet }}"
+          push_allowed: >-
+            {{ not in_quiet or quiet_action == 'push_only'
+               or (quiet_action == 'speak_later' and quiet_too_long == 'push_only') }}
+
+      - alias: "B2b · Wait until quiet hours end"
+        if:
+          - condition: template
+            value_template: "{{ waits }}"
+        then:
+          - alias: "Tell the phone right away"
+            if:
+              - condition: template
+                value_template: >-
+                  {{ quiet_push == 'now' and notify_service | default('', true) | string | trim != '' }}
+            then:
+              - variables:
+                  now_service: >-
+                    {%- set svc = notify_service | string | trim -%}
+                    {{ svc if svc.startswith('notify.') else 'notify.' ~ svc }}
+                  now_line: >-
+                    {{ (fixed_message | default('Your coffee is ready.', true) | string)
+                       | replace('{time}', finished_at) | replace('{minutes}', '0')
+                       | replace('{room}', '') | replace('{speaker}', '')
+                       | replace('{persona}', voice_assistant | default('', true) | string) }}
+                  now_text: >-
+                    {%- set t = push_message | default('', true) | string -%}
+                    {%- if t | trim == '' -%}{{ now_line }}
+                    {%- else -%}
+                      {{ t | replace('{time}', finished_at) | replace('{minutes}', '0')
+                           | replace('{room}', '') | replace('{speaker}', '')
+                           | replace('{persona}', voice_assistant | default('', true) | string)
+                           | replace('{spoken}', now_line) }}
+                    {%- endif -%}
+              - if:
+                  - condition: template
+                    value_template: "{{ push_data is mapping and push_data | length > 0 }}"
+                then:
+                  - action: "{{ now_service }}"
+                    continue_on_error: true
+                    data:
+                      title: "{{ push_title }}"
+                      message: "{{ now_text }}"
+                      data: "{{ push_data }}"
+                else:
+                  - action: "{{ now_service }}"
+                    continue_on_error: true
+                    data:
+                      title: "{{ push_title }}"
+                      message: "{{ now_text }}"
+          - alias: "Wait; a newer coffee takes over"
+            wait_for_trigger:
+              - trigger: state
+                entity_id: !input brew_sensor
+                from: "on"
+                to: "off"
+            timeout:
+              seconds: "{{ quiet_seconds_left | int(0) }}"
+            continue_on_timeout: true
+          - if:
+              - condition: template
+                value_template: "{{ wait.trigger is not none }}"
+            then:
+              - stop: "A newer coffee is done; its own run announces it"
+          - if:
+              - condition: template
+                value_template: >-
+                  {{ not (enable_toggle | default('', true) | string | length == 0
+                          or is_state(enable_toggle, 'on')) }}
+            then:
+              - stop: "Switched off while waiting"
+
+      # From here on a waited announcement is a normal one: the room, the voice
+      # and the line are chosen now, not when the coffee was done.
+      - alias: "B2c · After the wait"
+        variables:
+          minutes_ago: "{{ ((as_timestamp(now()) - finished_ts) / 60) | round(0) | int if waits else 0 }}"
+          speech_allowed: "{{ speech_allowed or waits }}"
+          push_allowed: "{{ quiet_push == 'with_speech' if waits else push_allowed }}"
+
+      # Same resolution as notification_follow_me §4.
+      - alias: "B3 · Resolve presence to a speaker"
+        variables:
+          _ps: "{{ presence_status | default('', true) | string }}"
+          _np_speaker: >-
+            {%- set home = (_ps == '' ) or state_attr(_ps, 'someone_home') != false -%}
+            {%- set inst = _np_instance | default('', true) | string -%}
+            {%- if _np_mode == 'never' or (_np_mode == 'home' and not home) -%}{{ '' }}
+            {%- elif inst != '' and has_value(inst) -%}{{ inst }}
+            {%- elif _ps != '' -%}{{ state_attr(_ps, 'available_speaker') | default('', true) }}
+            {%- else -%}{{ '' }}
+            {%- endif -%}
+          _presence_down: >-
+            {%- if _np_speaker | length == 0 -%}{{ false }}
+            {%- elif _np_threshold == 'house' -%}{{ _ps != '' and is_state(_ps, 'on') }}
+            {%- else -%}
+              {%- set own = presence_list | default([], true) | list -%}
+              {%- set total = own | count -%}
+              {%- set dead = own | reject('has_value') | list | count -%}
+              {%- set n = _np_threshold | int(0) -%}
+              {%- set need = total if (n <= 0 or n > total) else n -%}
+              {{ total > 0 and dead >= need }}
+            {%- endif -%}
+          active_index: >-
+            {%- set ns = namespace(idx=-1) -%}
+            {%- if not (_presence_down | bool(false)) -%}
+              {%- for s in presence_list | default([], true) -%}
+                {%- if is_state(s, 'on') and ns.idx == -1 -%}{%- set ns.idx = loop.index0 -%}{%- endif -%}
+              {%- endfor -%}
+            {%- endif -%}
+            {{ ns.idx }}
+          target_speaker: >-
+            {%- set idx = active_index | int(-1) -%}
+            {%- if idx >= 0 and idx < (satellite_list | default([], true) | length) -%}{{ satellite_list[idx] }}
+            {%- else -%}{{ _np_speaker }}
+            {%- endif -%}
+          room_name: >-
+            {%- set idx = active_index | int(-1) -%}
+            {%- set src = presence_list[idx] if idx >= 0 else target_speaker -%}
+            {{ (area_name(src) if src else '') or (area_name(target_speaker) if target_speaker else '') or '' }}
+          speaker_name: >-
+            {{ (state_attr(target_speaker, 'friendly_name') if target_speaker else '') or target_speaker }}
+
+      # ⑨ Script first. Started now, so that it runs while the line is
+      # written; B7b waits for it. Only when there is something to say.
+      - alias: "B3b · Script first (⑨): start the first one"
+        variables:
+          _first_go: >-
+            {{ _first_list | count > 0 and first_scripts_when in ['before_speech', 'both']
+               and speech_allowed and target_speaker | length > 0 }}
+          _first_ts: "{{ as_timestamp(now()) }}"
+          _first_deadline: "{{ as_timestamp(now()) + (first_scripts_max_wait | float(180)) }}"
+          _first_was_on: "{{ _first_go and is_state(_first_list[0], 'on') }}"
+      - if:
+          - condition: template
+            value_template: "{{ _first_go }}"
+        then:
+          - action: script.turn_on
+            continue_on_error: true
+            target:
+              entity_id: "{{ _first_list[0] }}"
+            data:
+              variables:
+                speaker: "{{ target_speaker }}"
+                room: "{{ room_name }}"
+                moment: before_speech
+                source: coffee_ready
+
+      # Same agent selection as notification_follow_me §0r.
+      - alias: "B4 · Resolve persona (agent + voice)"
+        choose:
+          - conditions:
+              - condition: template
+                value_template: >-
+                  {{ use_dispatcher | bool(false)
+                     and (dispatcher_toggle | default('', true) | string | length > 0)
+                     and is_state(dispatcher_toggle, 'on') }}
+            sequence:
+              - action: pyscript.agent_dispatch
+                response_variable: dispatch
+                continue_on_error: true
+                data:
+                  wake_word: ""
+                  intent_text: "{{ dispatch_intent }}"
+                  skip_continuity: true
+          - conditions:
+              - condition: template
+                value_template: "{{ voice_assistant | default('', true) | string | trim | length > 0 }}"
+            sequence:
+              - action: pyscript.agent_dispatch
+                response_variable: dispatch
+                continue_on_error: true
+                data:
+                  pipeline_name: "{{ voice_assistant }}"
+      - variables:
+          _d: "{{ dispatch if (dispatch is defined and dispatch is mapping) else {} }}"
+          llm_agent: "{{ _d.get('agent', '') }}"
+          persona: "{{ _d.get('pipeline_name', _d.get('persona', '')) }}"
+          tts_engine: >-
+            {%- set h = fallback_voice_helper | default('', true) | string -%}
+            {%- set hv = states(h) if h else '' -%}
+            {%- if voice_override | default('', true) | string | length > 0 -%}{{ voice_override }}
+            {%- elif _d.get('tts_engine', '') | length > 0 -%}{{ _d.get('tts_engine') }}
+            {%- elif fallback_tts_engine | default('', true) | string | length > 0 -%}{{ fallback_tts_engine }}
+            {%- elif hv.startswith('tts.') -%}{{ hv }}
+            {%- else -%}{{ '' }}
+            {%- endif -%}
+          tts_voice: >-
+            {{ voice_id_override if (voice_id_override | default('', true) | string | length > 0)
+               else _d.get('tts_voice', '') }}
+
+      - alias: "B5 · Fixed line (always computed: fixed mode + LLM fallback)"
+        variables:
+          fixed_line: >-
+            {{ ((late_fixed_message if waits else fixed_message) | default('Your coffee is ready.', true) | string)
+               | replace('{time}', finished_at) | replace('{minutes}', minutes_ago | string)
+               | replace('{room}', room_name)
+               | replace('{speaker}', speaker_name) | replace('{persona}', persona) }}
+
+      - alias: "B6 · LLM line"
+        if:
+          - condition: template
+            value_template: >-
+              {{ message_mode == 'llm' and llm_agent | length > 0
+                 and (speech_allowed or push_allowed) }}
+        then:
+          - action: conversation.process
+            response_variable: llm_result
+            continue_on_error: true
+            data:
+              agent_id: "{{ llm_agent }}"
+              text: >-
+                [COFFEE READY]
+                {{ ((late_prompt if waits and late_prompt | default('', true) | trim != '' else llm_prompt) | string)
+                   | replace('{time}', finished_at) | replace('{minutes}', minutes_ago | string)
+                   | replace('{room}', room_name)
+                   | replace('{speaker}', speaker_name) | replace('{persona}', persona) }}
+                {% if room_name %}I'm in the {{ room_name }}.{% endif %}
+                {% set ce = context_entities | default([], true) %}
+                {% if ce | length > 0 %}
+                Context (current states):
+                {% for e in ce %}- {{ state_attr(e, 'friendly_name') or e }}: {{ states(e) }}{{ ' ' ~ state_attr(e, 'unit_of_measurement') if state_attr(e, 'unit_of_measurement') else '' }}
+                {% endfor %}
+                {% endif %}
+
+      - alias: "B7 · Pick the final line"
+        variables:
+          llm_line: >-
+            {%- set r = llm_result if llm_result is defined else {} -%}
+            {%- set resp = (r or {}).get('response', {}) if r is mapping else {} -%}
+            {%- if resp.get('response_type', '') == 'error' -%}{{ '' }}
+            {%- else -%}{{ (resp.get('speech', {}).get('plain', {}).get('speech', '') or '') | trim }}
+            {%- endif -%}
+          announcement: >-
+            {%- set line = llm_line if (message_mode == 'llm' and llm_line | length > 0) else fixed_line -%}
+            {%- set cap = max_chars | int(300) -%}
+            {%- if line | length > cap -%}
+              {%- set cut = line[:cap] -%}
+              {%- set dot = [cut.rfind('. '), cut.rfind('! '), cut.rfind('? ')] | max -%}
+              {{ cut[:dot + 1] if dot > 20 else cut }}
+            {%- else -%}{{ line }}
+            {%- endif -%}
+          line_source: "{{ 'llm' if (message_mode == 'llm' and llm_line | length > 0) else 'fixed' }}"
+
+      - alias: "B7b · Script first (⑨): wait, the others one after another, pause"
+        if:
+          - condition: template
+            value_template: "{{ _first_go }}"
+        then:
+          - repeat:
+              for_each: "{{ _first_list }}"
+              sequence:
+                - variables:
+                    _s_first: "{{ repeat.first }}"
+                    _s_ts: "{{ _first_ts if repeat.first else as_timestamp(now()) }}"
+                    _s_was_on: "{{ _first_was_on if repeat.first else is_state(repeat.item, 'on') }}"
+                - if:
+                    - condition: template
+                      value_template: "{{ not _s_first and as_timestamp(now()) < _first_deadline }}"
+                  then:
+                    - action: script.turn_on
+                      continue_on_error: true
+                      target:
+                        entity_id: "{{ repeat.item }}"
+                      data:
+                        variables:
+                          speaker: "{{ target_speaker }}"
+                          room: "{{ room_name }}"
+                          moment: before_speech
+                          source: coffee_ready
+                - wait_template: >-
+                    {{ is_state(repeat.item, 'off')
+                       and (_s_was_on or as_timestamp(state_attr(repeat.item, 'last_triggered'), 0) >= _s_ts) }}
+                  timeout:
+                    seconds: "{{ [_first_deadline - as_timestamp(now()), 0] | max }}"
+                  continue_on_timeout: true
+          - variables:
+              _first_left: "{{ _first_list | select('is_state', 'on') | list | count > 0 }}"
+          - if:
+              - condition: template
+                value_template: >-
+                  {{ (first_scripts_pause | float(0)) > 0 and not _first_left
+                     and as_timestamp(now()) < _first_deadline }}
+            then:
+              - delay:
+                  seconds: >-
+                    {{ [first_scripts_pause | float(0), _first_deadline - as_timestamp(now())] | min | round(1) }}
+      - variables:
+          _first_waited: "{{ (as_timestamp(now()) - _first_ts) | round(0) | int if _first_go else 0 }}"
+          _first_gave_up: >-
+            {{ _first_go and (as_timestamp(now()) >= _first_deadline - 0.5
+                              or _first_list | select('is_state', 'on') | list | count > 0) }}
+
+      - alias: "B8 · Speak"
+        if:
+          - condition: template
+            value_template: >-
+              {{ speech_allowed and target_speaker | length > 0
+                 and announcement | length > 0 and tts_engine | length > 0 }}
+        then:
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: "{{ tts_delivery == 'queue' }}"
+                sequence:
+                  - action: pyscript.tts_queue_speak
+                    response_variable: _tts_result
+                    continue_on_error: true
+                    data:
+                      text: "{{ announcement }}"
+                      voice: "{{ tts_engine }}"
+                      voice_id: "{{ tts_voice }}"
+                      target_mode: explicit
+                      target: "{{ target_speaker }}"
+                      priority: "{{ tts_priority | int(2) }}"
+                      max_age_minutes: !input message_max_age
+                      volume_level: "{{ tts_volume | float(0) }}"
+                      restore_volume: "{{ restore_volume | bool(false) }}"
+                      volume_restore_delay: "{{ volume_restore_delay | int(8) }}"
+                      announce: "{{ tts_announce | bool(true) }}"
+                      duck: "{{ tts_duck | bool(true) }}"
+                      chime_path: "{{ chime_path }}"
+                      chime_duration_ms: "{{ chime_duration_ms | int(0) }}"
+                      cache: "{{ tts_cache }}"
+                      agent: "{{ persona }}"
+                      metadata:
+                        agent_name: "{{ persona }}"
+                        message: "{{ announcement[:200] }}"
+                        topic: "coffee_ready"
+                        source: "coffee_ready"
+            default:
+              - action: tts.speak
+                continue_on_error: true
+                target:
+                  entity_id: "{{ tts_engine }}"
+                data:
+                  media_player_entity_id: "{{ target_speaker }}"
+                  message: "{{ announcement }}"
+                  options: "{{ {'voice': tts_voice} if tts_voice | length > 0 else {} }}"
+          # Spoken only if the queue accepted it (tts.speak gives no result)
+          # and doesn't hold it because somebody is on the phone.
+          - variables:
+              spoken: >-
+                {%- if tts_delivery == 'queue' -%}
+                  {{ (_tts_result | default({})) is mapping
+                     and (_tts_result | default({})).get('status', '') in ['queued', 'ok']
+                     and not (_tts_result | default({})).get('held', false) }}
+                {%- else -%}{{ true }}
+                {%- endif -%}
+
+      - alias: "B9 · Phone push"
+        variables:
+          spoken: "{{ spoken | default(false) }}"
+          do_push: >-
+            {%- set svc = notify_service | default('', true) | string | trim -%}
+            {%- if svc == '' or not push_allowed or announcement | length == 0 -%}{{ false }}
+            {%- elif in_quiet -%}{{ true }}
+            {%- elif push_mode == 'always' -%}{{ true }}
+            {%- elif push_mode == 'unspoken' and not spoken -%}{{ true }}
+            {%- elif not spoken and target_speaker | length == 0 and fallback_mode == 'mobile_push' -%}{{ true }}
+            {%- else -%}{{ false }}
+            {%- endif -%}
+          push_service: >-
+            {%- set svc = notify_service | default('', true) | string | trim -%}
+            {{ svc if svc.startswith('notify.') else 'notify.' ~ svc }}
+          push_text: >-
+            {%- set t = push_message | default('', true) | string -%}
+            {%- if t | trim == '' -%}{{ announcement }}
+            {%- else -%}
+              {{ t | replace('{time}', finished_at) | replace('{minutes}', minutes_ago | string)
+                   | replace('{room}', room_name)
+                   | replace('{speaker}', speaker_name) | replace('{persona}', persona)
+                   | replace('{spoken}', announcement) }}
+            {%- endif -%}
+      - if:
+          - condition: template
+            value_template: "{{ do_push }}"
+        then:
+          - if:
+              - condition: template
+                value_template: "{{ push_data is mapping and push_data | length > 0 }}"
+            then:
+              - action: "{{ push_service }}"
+                continue_on_error: true
+                data:
+                  title: "{{ push_title }}"
+                  message: "{{ push_text }}"
+                  data: "{{ push_data }}"
+            else:
+              - action: "{{ push_service }}"
+                continue_on_error: true
+                data:
+                  title: "{{ push_title }}"
+                  message: "{{ push_text }}"
+
+      - alias: "B10 · Stamp cooldown"
+        if:
+          - condition: template
+            value_template: >-
+              {{ (spoken or do_push or (waits and quiet_push == 'now')) and cooldown_helper | default('', true) | string | length > 0 }}
+        then:
+          - action: input_datetime.set_datetime
+            continue_on_error: true
+            target:
+              entity_id: "{{ cooldown_helper }}"
+            data:
+              timestamp: "{{ as_timestamp(now()) | int }}"
+
+      - alias: "B11 · Logbook"
+        action: logbook.log
+        continue_on_error: true
+        data:
+          name: "Coffee Ready"
+          message: >-
+            {{ trigger_id }}: {{ 'spoke on ' ~ target_speaker if spoken else 'not spoken' }}
+            ({{ line_source }}{{ ', ' ~ persona if persona else '' }}){{ ', pushed' if do_push or (waits and quiet_push == 'now') else '' }}
+            {{- ', done at ' ~ finished_at ~ ', waited for quiet hours' if waits else '' }}
+            {{- ', ran ' ~ (_first_list | join(', ')) ~ ' first, waited ' ~ _first_waited ~ ' s' ~ (' and gave up waiting' if _first_gave_up else '') if _first_go else '' }}
+            — "{{ announcement[:120] }}"

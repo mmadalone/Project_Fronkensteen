@@ -18,6 +18,7 @@ blueprint:
     remain ON until the new run completes its cleanup.
 
     ### Recent changes
+    - **v4.9:** Error replies from the agent are no longer spoken
     - **v4.8:** Audit fix — fixed leading whitespace in `person_name` template
       (switched to `{%- -%}` whitespace control), added `choose` guards on
       `conversation.process` and `assist_satellite.start_conversation` to match
@@ -783,6 +784,16 @@ actions:
               agent_id: "{{ dispatch_agent }}"
               text: "{{ v_greeting_prefix }} {{ v_ai_greeting_prompt }}"
             continue_on_error: true
+          # An error reply carries its message as speech. It isn't text to relay (AP-94).
+          - alias: "Drop an error reply (the fixed text is used)"
+            if:
+              - condition: template
+                value_template: >-
+                  {{ ai_greeting is not defined
+                     or (ai_greeting or {}).get('response', {}).get('response_type', '') == 'error' }}
+            then:
+              - variables:
+                  ai_greeting: {response: {speech: {plain: {}}}}
 
   - alias: "Extract greeting text with fallback if LLM failed"
     variables:

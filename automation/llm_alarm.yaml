@@ -12,6 +12,10 @@ blueprint:
 
     ### Recent changes
 
+    - **v14:** Error replies from the agent are no longer spoken
+
+    - **v13:** Fix post-snooze message that stopped the run (missing response_variable)
+
     - **v12:** Audit fix — added `| default()` guards to
       `v_wakeup_time` and `v_post_tts_timeout` in LLM prompt
       meta block for full defensive consistency
@@ -710,6 +714,16 @@ actions:
                 {% endif %}
             response_variable: wake_llm
             continue_on_error: true
+          # An error reply carries its message as speech. It isn't text to relay (AP-94).
+          - alias: "Drop an error reply (the fixed text is used)"
+            if:
+              - condition: template
+                value_template: >-
+                  {{ wake_llm is not defined
+                     or (wake_llm or {}).get('response', {}).get('response_type', '') == 'error' }}
+            then:
+              - variables:
+                  wake_llm: {response: {speech: {plain: {}}}}
           # Defensive traversal — any intermediate key could be None
           # if the LLM call errored or returned an unexpected shape (§3.6).
           - alias: "Set wake message"
@@ -843,6 +857,7 @@ actions:
 
           - alias: "Speak wake-up message again after snooze"
             action: pyscript.tts_queue_speak
+            response_variable: _tts
             data:
               text: "{{ wake_message }}"
               voice: "{{ dispatch_voice }}"

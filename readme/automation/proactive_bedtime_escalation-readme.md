@@ -376,7 +376,7 @@ Unified presence-based escalation blueprint with inline bedtime routine. Combine
 
 | Input | Default | Description |
 |-------|---------|-------------|
-| `ducking_flag` | `input_boolean.ai_ducking_flag` | Boolean indicating audio ducking is active |
+| `ducking_flag` | `sensor.ai_ducking_flag` | Boolean indicating audio ducking is active |
 | `duck_guard_enabled` | `input_boolean.ai_duck_guard_enabled` | Boolean that enables the duck guard system |
 | `dispatcher_enabled` | `input_boolean.ai_dispatcher_enabled` | Boolean that enables the AI agent dispatcher |
 

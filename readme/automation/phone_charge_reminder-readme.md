@@ -126,12 +126,13 @@ Escalating TTS reminders when a device's battery drops below configurable thresh
 |-------|---------|-------------|
 | `delivery_backend` | `pyscript_queue` | How announcements are delivered: `pyscript_queue` (PF TTS queue cascade), `tts_speak` (generic HA `tts.speak`), `assist_satellite` (announce only), `notify` (text-only). |
 | `satellite_entity` | *(empty)* | Assist Satellite for announcements (priority over media player). Used by `pyscript_queue` and `assist_satellite`. |
+| `message_max_age` | `house` | "Too old after": an announcement that had to wait longer, for example during a phone call, is dropped. `house` = `input_number.ai_tts_max_age_minutes` (alerts never), `0` = never, or a number of minutes. Used by `pyscript_queue` |
 | `tts_output_player` | *(empty)* | Media player for TTS. Used by `pyscript_queue` and `tts_speak`. |
 | `tts_engine` | *(empty)* | TTS engine entity (e.g. `tts.home_assistant_cloud`, `tts.piper`). Used by the `tts_speak` backend. |
 | `tts_voice` | *(empty)* | **(v12)** HA Cloud / Azure neural voice for the `tts_speak` backend. Pick a common voice or type any full `…Neural` ID (add a style with `\|\|`, e.g. `AriaNeural\|\|cheerful`). Blank = engine default. Cloud-only; ignored by other engines/backends. |
 | `tts_voice_language` | *(empty)* | **(v12)** Language code paired with `tts_voice` (e.g. `en-US`, `es-ES`, `ca-ES`). Required for non-English voices — HA Cloud otherwise silently falls back to its default-language voice. Blank = engine default. |
 | `notify_service` | *(empty)* | Notify service name (e.g. `notify.mobile_app_pixel`). Used by the `notify` backend. |
-| `tts_volume` | `0.0` | TTS volume (0 = don't change). Used by the `pyscript_queue` backend. |
+| `tts_volume` | `0.0` | TTS volume (0 = don't change). The previous volume is restored a few seconds after the reminder. Used by the `pyscript_queue` backend. |
 | `bypass_ducking` | `false` | Skip volume ducking on other speakers during TTS. Used by the `pyscript_queue` backend. |
 
 </details>
@@ -224,6 +225,8 @@ Escalating TTS reminders when a device's battery drops below configurable thresh
 
 ## Changelog
 
+- **v14:** New input `message_max_age` ("Too old after"): what had to wait too long during a phone call is dropped.
+- **v13:** Error replies from the agent are no longer spoken. The speaker's volume is restored after the reminder; the input promised it, but it never happened.
 - **v12:** The `tts_speak` delivery backend can now use a specific HA Cloud (Azure neural) voice. New inputs `tts_voice` (a dropdown of common en-US/es-ES/ca-ES voices that also accepts any custom Azure ID, e.g. `AriaNeural||cheerful`) and `tts_voice_language` (the paired language code, required for non-English voices). The voice rides in `tts.speak` `options.voice`; `options` is attached only when a voice is set, so non-cloud engines and existing instances are unaffected.
 - **v11:** New `congrats_cooldown_minutes` slider (5--120 min, default 30). The plug-in celebration is gated by how long the device was unplugged, so rapid re-plugs at low battery no longer spam congratulations.
 - **v10:** Pluggable `delivery_backend` selector -- `pyscript_queue` (default, current behavior), `tts_speak` (generic HA `tts.speak`), `assist_satellite`, or `notify` (text-only). New `tts_engine` and `notify_service` inputs support the new backends. Existing instances keep their exact behavior (default `pyscript_queue`).

@@ -151,7 +151,7 @@ Start
 | Input | Default | Description |
 |-------|---------|-------------|
 | `tts_announce` | `false` | Use announce mode for TTS (ducks + resumes audio) |
-| `tts_output_volume` | `0.0` | Fixed volume for TTS playback. 0 = use current volume |
+| `tts_output_volume` | `0.0` | Fixed volume for TTS playback, restored a few seconds after it ends. 0 = use current volume |
 
 </details>
 
@@ -191,11 +191,12 @@ Start
 - **Mode:** `single`
 - The script reads the notification sensor's current state directly (no trigger) -- it replays whatever notification is current at call time
 - Deprecated section 4 inputs are declared but never read in the sequence -- HA silently ignores them, and removing them would break existing instances
-- TTS queue sets volume but does not restore it afterward -- VA satellites set their own volume on the next voice interaction
+- The TTS queue sets the volume and restores the previous one a few seconds after the replay (dropped in v2.0.0, back since v2.2.1)
 - The follow-me bypass uses a refcount pattern so multiple concurrent callers cannot accidentally leave follow-me permanently disabled
 
 ## Changelog
 
+- **v2.2.1** -- Error replies from the agent are no longer spoken; the fixed line is used. The speaker's volume is restored after a replay again (v2.0.0 had dropped that).
 - **v2.2.0** -- New `no_presence_mode` input (section 2; default `always`): `home`, `always` or `never` (no fallback speaker; the script stops). New `presence_down_threshold` input: `all` (default, the earlier behaviour), `house`, or a typed number of this script's own presence sensors. The house-wide speaker can now also play when the house reads away (`fallback_satellite` already did). Replaces the old known limit that an instance could not refuse the house-wide speaker.
 - **v2.1.0** -- No new input. When presence is down the room scan is skipped and `fallback_satellite` is used; if it is empty or unavailable, the house-wide `input_text.ai_no_presence_speaker` is used (while someone is home).
 - **v2.0.1** -- Fix HA 2026.6+ regression that silently broke replay: core attribute keys became an `EntityStateAttribute` StrEnum, so a rendered attributes dict stopped being a valid Python literal and HA quietly degraded it to a string inside `variables:` blocks (surfacing later as `'str object' has no attribute 'get'`). `_attrs` now round-trips through `| to_json | from_json`.

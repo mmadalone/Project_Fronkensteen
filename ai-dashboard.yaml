@@ -377,6 +377,8 @@ views:
         name: Last Agent
       - entity: input_select.ai_dispatcher_mode
         name: Dispatch Mode
+      - entity: input_boolean.ai_dispatcher_local_first
+        name: "Remote: Simple Commands Without Agent"
       - entity: sensor.ai_last_interaction
         name: Last Topic
         type: attribute
@@ -397,7 +399,7 @@ views:
         name: Occupancy
       - type: divider
       # ── Raw Signals ──
-      - entity: device_tracker.oppo_a60
+      - entity: device_tracker.oppo_a60_wifi
         name: Miquel WiFi
       - entity: device_tracker.redmi_note_14
         name: Jessica WiFi
@@ -1136,15 +1138,15 @@ views:
         name: Ducking Active
       - entity: sensor.ai_duck_manager_status
         name: Engine Status
-      - entity: input_number.ai_tts_duck_volume
+      - entity: input_number.ai_duck_volume
         name: Duck Volume Level
-      - entity: input_number.ai_tts_announcement_volume
+      - entity: input_number.ai_duck_announce_volume
         name: Announcement Volume
       - entity: input_select.ai_tts_restore_mode
         name: Restore Mode
-      - entity: input_number.ai_tts_restore_fixed_delay
+      - entity: input_number.ai_duck_restore_delay
         name: Fixed Delay (s)
-      - entity: input_number.ai_tts_restore_timeout
+      - entity: input_number.ai_duck_restore_timeout
         name: Dynamic Timeout (s)
       - entity: input_text.ai_tts_restore_satellites
         name: Monitor Satellites
@@ -1376,7 +1378,9 @@ views:
 
         Defers TTS playback while you are on a phone call.
 
-        Deferred items flush automatically when the call ends.'
+        Deferred items play when the call ends, unless they are too old by then.
+
+        Alerts and briefings always play.'
     - type: entities
       title: Phone Call
       entities:
@@ -1384,6 +1388,8 @@ views:
         name: Call Active
       - entity: input_boolean.ai_phone_call_defer_tts
         name: Defer TTS During Calls
+      - entity: input_number.ai_tts_max_age_minutes
+        name: Drop Messages Older Than
   - type: vertical-stack
     cards:
     - type: markdown
@@ -1913,7 +1919,7 @@ views:
       entities:
       - entity: sensor.identity_confidence_miquel
         name: Confidence
-      - entity: device_tracker.oppo_a60
+      - entity: device_tracker.oppo_a60_wifi
         name: WiFi
       - entity: device_tracker.madoppo
         name: GPS
@@ -2164,7 +2170,7 @@ views:
   - type: markdown
     title: Signal Breakdown
     content: >-
-      {%- set m_wifi = is_state('device_tracker.oppo_a60', 'home') -%}
+      {%- set m_wifi = is_state('device_tracker.oppo_a60_wifi', 'home') -%}
       {%- set j_wifi = is_state('device_tracker.redmi_note_14', 'home') -%}
       {%- set j_stale = is_state('input_boolean.ai_wifi_stale_jessica', 'on') -%}
       {%- set m_gps = is_state('device_tracker.madoppo', 'home') -%}
@@ -2227,16 +2233,8 @@ views:
     entities:
     - entity: binary_sensor.fp2_presence_sensor_workshop
       name: Workshop
-    - entity: binary_sensor.fp2_presence_sensor_living_room
-      name: Living Room
-    - entity: binary_sensor.fp2_presence_sensor_main_room
-      name: Main Room
-    - entity: binary_sensor.fp2_presence_sensor_kitchen
-      name: Kitchen
-    - entity: binary_sensor.fp2_presence_sensor_bed
-      name: Bed
-    - entity: binary_sensor.fp2_presence_sensor_lobby
-      name: Lobby
+    - entity: binary_sensor.fp2_presence_sensor_workshop_area
+      name: Workshop zone
     - entity: binary_sensor.fp2_presence_sensor_bathroom
       name: Bathroom
     - entity: binary_sensor.fp2_presence_sensor_shower

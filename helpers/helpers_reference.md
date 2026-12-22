@@ -85,6 +85,7 @@ The dispatcher routes conversations to AI personas based on keywords, time-of-da
 | Entity ID | Type | Tier | Purpose | Default |
 |-----------|------|------|---------|---------|
 | `input_boolean.ai_dispatcher_enabled` | boolean | E | Master kill switch for the dispatcher. | ON |
+| `input_boolean.ai_dispatcher_local_first` | boolean | E | For the conversation agent *Fronkensteen Dispatcher*. ON: Home Assistant tries simple commands ("turn on the light") itself first, faster and without an LLM call. OFF: the persona on duty answers everything. | OFF |
 | `input_boolean.ai_keyword_manual` | boolean | E | When ON, manually-added keywords are "sticky" (prefixed with `!` in memory). | ON |
 | `input_select.ai_dispatcher_mode` | select | E | Routing mode. **auto**: keyword + era matching. **round_robin**: cycle through agents. **fixed**: always use `ai_dispatcher_fixed_agent`. **random**: random selection. | `auto` |
 | `input_select.ai_dispatcher_era_morning` | select | E | Preferred persona for morning hours. **rotate** cycles through all. **none** skips era preference. Options populated dynamically from discovered pipelines. | — |
@@ -214,25 +215,26 @@ Queues TTS messages, manages speaker selection, handles playback timing.
 | `input_boolean.ai_tts_queue_active` | boolean | E [system] | ON while the TTS queue is processing. | OFF |
 | `input_boolean.ai_tts_volume_restore` | boolean | E | Enable volume restoration after TTS playback (software ducking speakers). | ON |
 | `input_boolean.ai_tts_strip_stage_directions` | boolean | E | Strip `*stage directions*` from TTS text before speaking. | ON |
-| `input_boolean.ai_assist_tts_reroute_enabled` | boolean | E | Kill switch of the Assist TTS Reroute blueprint (the default of its Kill switch input). OFF by default (each rerouted turn costs 2 LLM calls + 1 TTS call). | **OFF** |
+| `input_boolean.ai_assist_tts_reroute_enabled` | boolean | E | Kill switch of the Assist TTS Reroute blueprint (the default of its Kill switch input). OFF by default (each spoken answer costs 1 TTS call). | **OFF** |
 | `input_text.ai_default_speaker` | text | E [config] | Entity ID of default speaker when zone detection fails. | — |
 | `input_text.ai_no_presence_speaker` | text | E [config] | House-wide no-presence speaker. When someone is home but presence can't place them (all or enough presence sensors down, or no sensor sees anyone), spoken announcements go here. `media_player.` may be omitted. Empty = off. A blueprint instance's own speaker input wins over it. | — |
 | `input_number.ai_presence_fallback_threshold` | number | E [config] | How many of the presence sensors listed in `entity_config.yaml` `fp2_zones` must be unavailable before `binary_sensor.ai_presence_degraded` turns on (0-20, step 1). 0, or more than are configured = all of them. | — |
 | `input_text.ai_default_tts_voice` | text | E [config] | Default TTS voice identifier. | — |
 | `input_text.ai_tts_zone_priority` | text | E [config] | CSV of zone names in priority order. When multiple zones detect presence, first zone wins. | — |
 | `input_text.ai_tts_restore_satellites` | text | E [config] | CSV of satellite entity IDs to monitor during dynamic volume restore. | — |
-| `input_select.ai_tts_conflict_mode` | select | E | What to do when target speaker is already playing. **override**: interrupt. **wait**: queue behind current. **skip**: drop the message. | — |
-| `input_select.ai_tts_restore_mode` | select | E | Volume restore strategy. **dynamic**: waits for TTS to finish. **fixed**: waits a fixed delay. | — |
+| `input_select.ai_tts_conflict_mode` | select | E | What to do when the target speaker is already playing. **override**: speak at once. **wait**: let somebody who is talking finish first (30 s at most); music doesn't count on speakers that can announce over it. **skip**: drop the message, also when it's music. | — |
+| `input_select.ai_tts_restore_mode` | select | E | When the duck manager brings volumes back after a conversation with a voice satellite. **dynamic**: waits until the announcement players stop playing, then the post buffer. **fixed**: waits a fixed delay. Only for conversations with a voice satellite since 2026-12-20: spoken items of the TTS queue wait for their own speech. | — |
 | `input_number.ai_tts_playback_buffer` | number | D | Seconds of buffer before monitoring playback completion. | 0.5s |
 | `input_number.ai_tts_poll_interval` | number | D | Seconds between playback state polls. | 0.25s |
 | `input_number.ai_tts_max_timeout` | number | D | Max seconds to wait for playback to finish. | 30s |
-| `input_number.ai_tts_post_buffer` | number | D | Seconds to wait after playback ends before restoring volume. | 0.3s |
+| `input_number.ai_tts_post_buffer` | number | D | Seconds to wait after playback ends before restoring volume. Since 2026-12-20 also the pause before ducked players come back after a TTS queue item. | 0.3s |
+| `input_number.ai_tts_max_age_minutes` | number | E | Announcements that had to wait longer than this, for example during a phone call, are dropped. 0 = never. Alerts (priority 0 and 1) and briefings always play; blueprint instances can have their own limit ("Too old after"). | 15 min |
 | `input_number.ai_tts_max_ambient` | number | D | Max ambient (low-priority) messages in queue. | 3 |
 | `input_number.ai_tts_default_duration` | number | D | Assumed TTS duration when actual duration unavailable. | 5s |
 | `input_number.ai_tts_generation_buffer` | number | D | Seconds to wait for TTS audio file generation. | 2.0s |
 | `input_number.ai_tts_stuck_timeout_minutes` | number | D | Minutes before the queue auto-clears a stuck item. | 2 min |
-| `input_number.ai_tts_restore_fixed_delay` | number | D | Fixed delay before volume restore (when restore mode = fixed). | slider, 0.5-25s |
-| `input_number.ai_tts_restore_timeout` | number | D | Max seconds to wait during dynamic restore. | slider, 5-25s |
+| `input_number.ai_tts_restore_fixed_delay` | number | D | No code reads this one; `input_number.ai_duck_restore_delay` is in use. Fixed delay before volume restore (when restore mode = fixed). | slider, 0.5-25s |
+| `input_number.ai_tts_restore_timeout` | number | D | No code reads this one; `input_number.ai_duck_restore_timeout` is in use. Max seconds to wait during dynamic restore. | slider, 5-25s |
 | `input_number.ai_tts_cache_static_max_days` | number | D | Max age for cached TTS audio files. | — |
 | `input_number.ai_tts_cache_max_size_mb` | number | D | Max TTS cache size in MB. | — |
 | `input_number.ai_tts_cache_protect_hours` | number | D | Hours during which recently-used cache entries are protected from eviction. | — |
@@ -250,16 +252,16 @@ Lowers media volume during TTS announcements, then restores it.
 | `input_boolean.ai_duck_allow_manual_override` | boolean | E | Allow users to change volume manually during ducking without the manager fighting them. | ON |
 | `input_select.ai_duck_behavior` | select | E | Ducking strategy. **volume**: lower volume only. **pause**: pause media playback. **both**: lower volume and pause. | — |
 | `input_number.ai_duck_idle_delay` | number | E | Seconds of silence before considering a speaker "idle" (eligible for ducking). | slider, 1-60s |
-| `input_number.ai_tts_duck_volume` | number | E | Volume level to duck media to during TTS (0-1). | slider |
-| `input_number.ai_tts_announcement_volume` | number | E | Volume level for TTS announcements (0-1). | slider |
+| `input_number.ai_tts_duck_volume` | number | E | No code reads this one; `input_number.ai_duck_volume` is in use. Volume level to duck media to during TTS (0-1). | slider |
+| `input_number.ai_tts_announcement_volume` | number | E | No code reads this one; `input_number.ai_duck_announce_volume` is in use. Volume level for TTS announcements (0-1). | slider |
 | `input_number.ai_duck_watchdog_timeout` | number | D | Max seconds a duck session can last before watchdog force-restores. | slider, 5-600s |
 | `input_number.ai_duck_pre_delay_ms` | number | D | Milliseconds to wait after ducking before starting TTS. Avoids audio pop. | 0ms |
 | `input_number.ai_duck_default_volume` | number | D | Fallback volume when no pre-duck snapshot exists. | 0.5 |
 | `input_number.ai_duck_volume` | number | D | Duck Manager's own duck volume (may differ from TTS duck level). | 0.1 |
 | `input_number.ai_duck_announce_volume` | number | D | Duck Manager's announcement volume. | 0.5 |
-| `input_number.ai_duck_restore_delay` | number | D | Seconds to wait after TTS before restoring volume. | 0.5s |
-| `input_number.ai_duck_restore_timeout` | number | D | Max seconds for restore to complete before force-restoring. | 25s |
-| `input_number.ai_duck_post_buffer` | number | D | Seconds after restore before allowing another duck session. | 5s |
+| `input_number.ai_duck_restore_delay` | number | D | Seconds to wait before restoring volumes when the restore mode is **fixed**. Only for conversations with a voice satellite since 2026-12-20: spoken items of the TTS queue wait for their own speech. | 0.5s |
+| `input_number.ai_duck_restore_timeout` | number | D | Longest wait for the announcement players to stop playing when the restore mode is **dynamic**. Only for conversations with a voice satellite since 2026-12-20: spoken items of the TTS queue wait for their own speech. | 25s |
+| `input_number.ai_duck_post_buffer` | number | D | Seconds after the announcement players stop before volumes come back (restore mode **dynamic**). Only for conversations with a voice satellite since 2026-12-20: spoken items of the TTS queue wait for their own speech. | 5s |
 
 ---
 

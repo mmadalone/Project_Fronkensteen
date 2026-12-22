@@ -168,6 +168,12 @@ duck:
   satellites:
     - assist_satellite.YOUR_SATELLITE_1
 
+# Optional: the words that close an open mic after a handoff. Each list replaces the
+# built-in one (English, Spanish, Catalan; see conversation_sensor.py).
+# conversation_end_phrases:
+#   farewells: [goodbye, bye, see you later]   # said by you or by the assistant
+#   finished: [we're done, that's all]         # said by you, as a clause of its own
+
 system_health:
   json_configs:
     - /config/pyscript/tts_speaker_config.json

@@ -1,5 +1,5 @@
 # =============================================================================
-# Notification Follow-Me (v3.22.0)
+# Notification Follow-Me (v3.23.0)
 # =============================================================================
 # When a messaging notification arrives on the phone, determines the user's
 # room via FP2 presence sensors, routes to the nearest voice satellite, and
@@ -11,7 +11,7 @@
 # =============================================================================
 
 blueprint:
-  name: "Notification Follow-Me (v3.22.0)"
+  name: "Notification Follow-Me (v3.23.1)"
   author: madalone
   description: >
     ![Image](https://raw.githubusercontent.com/mmadalone/Project_Fronkensteen/main/images/header/notification-follow-me-header.jpeg)
@@ -29,6 +29,10 @@ blueprint:
     phone" fallback.
 
     ### Recent changes
+    - **v3.23.1:** The startup step also runs on Home Assistant before 2026.8 (its trigger never fired there)
+    - **v3.23.0:** New setting "Too old after": announcements held during a
+      phone call are dropped when they are too old
+    - **v3.22.1:** Error replies from the agent are no longer spoken
     - **v3.22.0:** Per-instance overrides for the no-presence speaker —
       `no_presence_mode` (only when someone is home / also when nobody
       is home / never) and `presence_down_threshold` (the house-wide
@@ -1619,6 +1623,32 @@ blueprint:
               min: 0
               max: 4
               step: 1
+        message_max_age:
+          name: Too old after (minutes)
+          description: >-
+            An announcement that has to wait, for example while somebody is on
+            the phone, is dropped when it is older than this. "Use the
+            house-wide setting" follows the AI TTS Too Old After helper;
+            alerts (priority 0 and 1) are then never too old. Pick a value or
+            type a number of minutes.
+          default: house
+          selector:
+            select:
+              custom_value: true
+              options:
+                - label: "Use the house-wide setting"
+                  value: house
+                - label: "5 minutes"
+                  value: "5"
+                - label: "15 minutes"
+                  value: "15"
+                - label: "30 minutes"
+                  value: "30"
+                - label: "60 minutes"
+                  value: "60"
+                - label: "Never too old"
+                  value: "0"
+
         watchdog_reminder_text:
           name: "Watchdog reminder TTS text"
           description: >
@@ -1772,11 +1802,11 @@ triggers:
     minutes: "/5"
 
   - alias: "HA restart — clear stale reminder state"
-    # Use homeassistant_started (late) instead of homeassistant.start (early)
-    # — the latter fires before pyscript registers services.
+    # Fires once HA has started, on every version (an event trigger on
+    # homeassistant_started never fires before HA 2026.8: AP-105).
     id: ha_startup
-    trigger: event
-    event_type: homeassistant_started
+    trigger: homeassistant
+    event: start
 
 # =============================================================================
 # CONDITIONS
@@ -1998,6 +2028,7 @@ actions:
                   target: "{{ _wd_satellite }}"
                   announce: "{{ tts_announce | bool(false) }}"
                   priority: "{{ _notif_priority | int(3) }}"
+                  max_age_minutes: !input message_max_age
                   duck: "{{ not bypass_ducking }}"
             else:
               - alias: "Log watchdog TTS skipped due to satellite state"
@@ -3080,6 +3111,16 @@ actions:
             {{ burst_rules_text }}
             --- END THREAD-AWARE BURST HANDLING ---
             {% endif %}
+      # An error reply carries its message as speech. It isn't text to relay (AP-94).
+      - alias: "Drop an error reply (the fixed text is used)"
+        if:
+          - condition: template
+            value_template: >-
+              {{ llm_result is not defined
+                 or (llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+        then:
+          - variables:
+              llm_result: {response: {speech: {plain: {}}}}
 
       - alias: "7a · Extract LLM response with defensive fallback"
         variables:
@@ -3478,6 +3519,7 @@ actions:
                           volume_level: "{{ tts_output_vol | float(0) }}"
                           announce: "{{ tts_announce | bool(false) }}"
                           priority: "{{ _notif_priority | int(3) }}"
+                          max_age_minutes: !input message_max_age
                           duck: "{{ not bypass_ducking }}"
                           metadata:
                             agent_name: "{{ dispatch_persona | default('rick') }}"
@@ -3499,6 +3541,7 @@ actions:
                       volume_level: "{{ tts_output_vol | float(0) }}"
                       announce: "{{ tts_announce | bool(false) }}"
                       priority: "{{ _notif_priority | int(3) }}"
+                      max_age_minutes: !input message_max_age
                       duck: "{{ not bypass_ducking }}"
                       metadata:
                         agent_name: "{{ dispatch_persona | default('rick') }}"
@@ -3764,6 +3807,16 @@ actions:
                 Summarize them briefly as a batch follow-up.
 
                 Batch entries: {{ _batch_context }}
+          # An error reply carries its message as speech. It isn't text to relay (AP-94).
+          - alias: "Drop an error reply (the fixed text is used)"
+            if:
+              - condition: template
+                value_template: >-
+                  {{ batch_llm_result is not defined
+                     or (batch_llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+            then:
+              - variables:
+                  batch_llm_result: {response: {speech: {plain: {}}}}
 
           - alias: "9ab-batch · Set batch announcement text"
             variables:
@@ -3835,6 +3888,7 @@ actions:
                       volume_level: "{{ tts_output_vol | float(0) }}"
                       announce: "{{ tts_announce | bool(false) }}"
                       priority: "{{ _notif_priority | int(3) }}"
+                      max_age_minutes: !input message_max_age
                       duck: "{{ not bypass_ducking }}"
             default:
               - alias: "No satellite — log batch tail skip"
@@ -4770,6 +4824,16 @@ actions:
                       {{ burst_combine_text }}
                       --- END BURST HANDLING ---
                       {% endif %}
+                # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                - alias: "Drop an error reply (the fixed text is used)"
+                  if:
+                    - condition: template
+                      value_template: >-
+                        {{ reminder_llm_result is not defined
+                           or (reminder_llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+                  then:
+                    - variables:
+                        reminder_llm_result: {response: {speech: {plain: {}}}}
 
                 # -------------------------------------------------------
                 # BLOCK 9: LLM extract with defensive fallback
@@ -4900,6 +4964,7 @@ actions:
                             volume_level: "{{ tts_output_vol | float(0) }}"
                             announce: "{{ tts_announce | bool(false) }}"
                             priority: "{{ _notif_priority | int(3) }}"
+                            max_age_minutes: !input message_max_age
                             duck: "{{ not bypass_ducking }}"
 
                     - alias: "No satellite — mobile push"

@@ -1,0 +1,432 @@
+blueprint:
+  name: "Agent Announce (v1.0.0)"
+  author: madalone
+  description: >-
+    # Agent Announce
+
+    Speaks a short message through the current agent. Give it a fixed message
+    and, optionally, a prompt: with a prompt the LLM writes the line in
+    character, and the fixed message is spoken if the LLM fails.
+
+    From automations, call it with script.turn_on, so a slow LLM never delays
+    the caller.
+
+    ### Requirements
+
+    - pyscript/tts_queue.py (tts_queue_speak)
+    - pyscript/common_utilities.py (conversation_with_timeout), only for the LLM
+    - pyscript/agent_dispatcher.py (agent_dispatch), only for the dispatcher
+
+    ### Recent changes
+
+    - **v1.0.0:** Initial release.
+
+  domain: script
+  source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/script/agent_announce.yaml
+  homeassistant:
+    min_version: "2025.7.0"
+
+  input:
+    # ===========================================================================
+    # ① QUIET HOURS
+    # ===========================================================================
+    quiet_hours:
+      name: "① Quiet hours"
+      icon: mdi:sleep
+      collapsed: false
+      description: >-
+        Calls made with "automatic" on stay silent between these times. Other
+        calls always speak.
+      input:
+        enable_quiet_hours:
+          name: "Use quiet hours"
+          default: true
+          selector:
+            boolean:
+
+        quiet_start:
+          name: "Quiet from"
+          default: "23:30:00"
+          selector:
+            time:
+
+        quiet_end:
+          name: "Quiet until"
+          default: "08:00:00"
+          selector:
+            time:
+
+    # ===========================================================================
+    # ② WORDING
+    # ===========================================================================
+    wording:
+      name: "② Wording"
+      icon: mdi:script-text
+      collapsed: true
+      description: "How the LLM writes lines for calls that include a prompt."
+      input:
+        enable_llm:
+          name: "Let the LLM write lines"
+          description: "Off = always speak the fixed message."
+          default: true
+          selector:
+            boolean:
+
+        style_prompt:
+          name: "Style instructions"
+          description: "Added after the prompt of every call."
+          default: >-
+            Reply only with the words to say out loud: one short sentence, two
+            at most. Stay in character. Do not ask questions and do not use any
+            tools.
+          selector:
+            text:
+              multiline: true
+
+        llm_timeout:
+          name: "Longest wait for the LLM"
+          description: "After this, the fixed message is spoken."
+          default: 20
+          selector:
+            number:
+              min: 5
+              max: 120
+              step: 5
+              unit_of_measurement: s
+
+        allow_banter:
+          name: "Let other agents react"
+          description: "On = reactive banter may comment on the message."
+          default: false
+          selector:
+            boolean:
+
+    # ===========================================================================
+    # ③ AGENT SELECTION
+    # ===========================================================================
+    agent_selection:
+      name: "③ Agent selection"
+      icon: mdi:head-cog
+      collapsed: true
+      description: >-
+        The dispatcher picks agent and voice. The other settings are used when
+        it is off or gives no answer.
+      input:
+        use_dispatcher:
+          name: "Use Dispatcher"
+          default: true
+          selector:
+            boolean:
+
+        dispatcher_enabled:
+          name: "Dispatcher enabled entity"
+          default: input_boolean.ai_dispatcher_enabled
+          selector:
+            entity:
+              domain: input_boolean
+
+        conversation_agent:
+          name: "Conversation agent without the dispatcher"
+          description: "Empty = speak the fixed message without the LLM."
+          default: ""
+          selector:
+            text:
+
+        tts_engine:
+          name: "TTS engine without the dispatcher"
+          default: tts.home_assistant_cloud
+          selector:
+            text:
+
+        tts_voice:
+          name: "TTS voice without the dispatcher"
+          description: "Empty = the engine's default voice."
+          default: ""
+          selector:
+            text:
+
+    # ===========================================================================
+    # ④ SPEAKER
+    # ===========================================================================
+    speaker:
+      name: "④ Speaker"
+      icon: mdi:speaker
+      collapsed: true
+      description: "Where and how loud."
+      input:
+        target_mode:
+          name: "Where to speak"
+          default: presence
+          selector:
+            select:
+              options:
+                - label: "Where someone is"
+                  value: presence
+                - label: "Always on the speaker below"
+                  value: explicit
+                - label: "On all speakers"
+                  value: broadcast
+
+        target_speaker:
+          name: "Speaker"
+          description: 'Only for "Always on the speaker below".'
+          default: ""
+          selector:
+            entity:
+              filter:
+                - domain: media_player
+
+        fallback_speaker:
+          name: "No-presence speaker"
+          description: >-
+            Only for "Where someone is": used when no presence sensor sees
+            anyone, also when nobody is home. Empty = the house-wide setting.
+          default: ""
+          selector:
+            entity:
+              filter:
+                - domain: media_player
+
+        output_volume:
+          name: "Volume (0 = leave as it is)"
+          default: 0
+          selector:
+            number:
+              min: 0
+              max: 1
+              step: 0.05
+              mode: slider
+
+        restore_volume:
+          name: "Restore the volume afterwards"
+          default: true
+          selector:
+            boolean:
+
+        tts_announce:
+          name: "Use announce mode for TTS"
+          description: "Lowers the current audio, speaks, then resumes it."
+          default: true
+          selector:
+            boolean:
+
+        bypass_ducking:
+          name: "Bypass volume ducking"
+          description: "On = do not lower the volume of other speakers."
+          default: false
+          selector:
+            boolean:
+
+        chime_path:
+          name: "Chime before the message"
+          description: "Audio file. Empty = no chime."
+          default: ""
+          selector:
+            text:
+
+        priority:
+          name: "Priority"
+          default: "1"
+          selector:
+            select:
+              options:
+                - label: "0 · Emergency"
+                  value: "0"
+                - label: "1 · Alert"
+                  value: "1"
+                - label: "2 · Normal"
+                  value: "2"
+                - label: "3 · Low"
+                  value: "3"
+                - label: "4 · Ambient"
+                  value: "4"
+
+    # ===========================================================================
+    # ⑤ NOTIFICATION FOLLOW-ME
+    # ===========================================================================
+    follow_me:
+      name: "⑤ Notification follow-me"
+      icon: mdi:bell-sleep
+      collapsed: true
+      description: "Pause notification follow-me while the message is spoken."
+      input:
+        bypass_follow_me:
+          name: "Bypass Notification Follow-Me"
+          default: false
+          selector:
+            boolean:
+
+        bypass_claim_script:
+          name: "Refcount claim script"
+          default: script.refcount_bypass_claim
+          selector:
+            entity:
+              domain: script
+
+        bypass_release_script:
+          name: "Refcount release script"
+          default: script.refcount_bypass_release
+          selector:
+            entity:
+              domain: script
+
+mode: queued
+max: 5
+
+fields:
+  message:
+    name: "Message"
+    description: "Fixed text. Spoken as it is, or as the fallback when a prompt is given."
+    required: true
+    selector:
+      text:
+        multiline: true
+  prompt:
+    name: "Prompt"
+    description: "Optional. What the LLM should say."
+    selector:
+      text:
+        multiline: true
+  automatic:
+    name: "Automatic"
+    description: "On: stay silent during quiet hours."
+    default: false
+    selector:
+      boolean:
+
+variables:
+  v_quiet_on: !input enable_quiet_hours
+  v_quiet_start: !input quiet_start
+  v_quiet_end: !input quiet_end
+  v_llm_on: !input enable_llm
+  v_style: !input style_prompt
+  v_llm_timeout: !input llm_timeout
+  v_banter: !input allow_banter
+  v_use_dispatcher: !input use_dispatcher
+  v_dispatcher_enabled: !input dispatcher_enabled
+  v_agent: !input conversation_agent
+  v_engine: !input tts_engine
+  v_voice: !input tts_voice
+  v_mode: !input target_mode
+  v_target: !input target_speaker
+  v_fallback_speaker: !input fallback_speaker
+  v_volume: !input output_volume
+  v_restore: !input restore_volume
+  v_announce: !input tts_announce
+  v_bypass_ducking: !input bypass_ducking
+  v_chime: !input chime_path
+  v_priority: !input priority
+  v_bypass: !input bypass_follow_me
+  v_claim: !input bypass_claim_script
+  v_release: !input bypass_release_script
+  v_prompt: "{{ prompt | default('', true) | string | trim }}"
+  dispatch: {}
+  llm: {}
+
+sequence:
+  - alias: "Automatic calls stay silent during quiet hours"
+    condition: template
+    value_template: >-
+      {% set t = now().strftime('%H:%M:%S') %}
+      {% set s = v_quiet_start | string %}
+      {% set e = v_quiet_end | string %}
+      {% set quiet = (s <= t < e) if s <= e else (t >= s or t < e) %}
+      {{ not (v_quiet_on and quiet and automatic | default(false) | bool(false)) }}
+
+  - alias: "Who is on duty?"
+    if:
+      - condition: template
+        value_template: "{{ v_use_dispatcher and is_state(v_dispatcher_enabled, 'on') }}"
+    then:
+      - action: pyscript.agent_dispatch
+        response_variable: dispatch
+        continue_on_error: true
+
+  - variables:
+      from_dispatcher: "{{ dispatch is mapping and (dispatch.get('tts_engine') or '') != '' }}"
+      use_agent: "{{ (dispatch.get('agent') if from_dispatcher else v_agent) or '' }}"
+      use_persona: "{{ (dispatch.get('persona') if from_dispatcher else '') or '' }}"
+      use_engine: "{{ dispatch.get('tts_engine') if from_dispatcher else v_engine }}"
+      use_voice: "{{ (dispatch.get('tts_voice') if from_dispatcher else v_voice) or '' }}"
+
+  - alias: "Let the LLM write the line"
+    if:
+      - condition: template
+        value_template: "{{ v_llm_on and v_prompt != '' and use_agent != '' }}"
+    then:
+      # The [NOTIFICATION marker keeps assist_tts_reroute and reactive_banter
+      # from speaking or answering this call themselves.
+      - action: pyscript.conversation_with_timeout
+        response_variable: llm
+        continue_on_error: true
+        data:
+          agent_id: "{{ use_agent }}"
+          timeout_secs: "{{ v_llm_timeout | int(20) }}"
+          text: |-
+            [NOTIFICATION — do NOT call any functions or tools. Respond only with speech text, no actions.] {{ v_prompt }}
+
+            {{ v_style }}
+
+            The plain version of the message is: {{ message }}
+
+  - alias: "Use the LLM's line, or the fixed message"
+    variables:
+      llm_line: >-
+        {% set r = (llm.get('response') if llm is mapping else none) or {} %}
+        {{ '' if r.get('response_type') == 'error'
+           else r.get('speech', {}).get('plain', {}).get('speech', '') | string | trim }}
+      line: "{{ llm_line if llm_line | string | length > 0 else message }}"
+      speak_tag: "agent_announce_{{ context.id }}"
+      # reactive_banter only reacts when agent_name and message are present.
+      speak_metadata: >-
+        {% set m = {'announce_tag': speak_tag, 'source': 'agent_announce'} %}
+        {{ dict(m, agent_name=use_persona or 'system', message=line[:200], topic='announcement') if v_banter else m }}
+
+  - alias: "Pause notification follow-me"
+    if:
+      - condition: template
+        value_template: "{{ v_bypass }}"
+    then:
+      - action: "{{ v_claim }}"
+        continue_on_error: true
+        data:
+          owner: "{{ this.entity_id }}"
+
+  - alias: "Speak"
+    action: pyscript.tts_queue_speak
+    response_variable: spoken
+    continue_on_error: true
+    data:
+      text: "{{ line }}"
+      voice: "{{ use_engine }}"
+      voice_id: "{{ use_voice }}"
+      agent: "{{ use_persona }}"
+      priority: "{{ v_priority | int(1) }}"
+      cache: "{{ 'none' if llm_line | string | length > 0 else 'static' }}"
+      target_mode: "{{ v_mode }}"
+      target: "{{ v_target if v_mode == 'explicit' else '' }}"
+      fallback_speaker: "{{ v_fallback_speaker }}"
+      volume_level: "{{ v_volume | float(0) }}"
+      restore_volume: "{{ v_restore }}"
+      announce: "{{ v_announce }}"
+      duck: "{{ not v_bypass_ducking }}"
+      chime_path: "{{ v_chime }}"
+      metadata: "{{ speak_metadata }}"
+
+  - alias: "Resume notification follow-me after the message"
+    if:
+      - condition: template
+        value_template: "{{ v_bypass }}"
+    then:
+      - wait_for_trigger:
+          - trigger: event
+            event_type: tts_queue_item_completed
+            event_data:
+              announce_tag: "{{ speak_tag }}"
+        timeout:
+          seconds: 60
+        continue_on_timeout: true
+      - action: "{{ v_release }}"
+        continue_on_error: true
+        data:
+          owner: "{{ this.entity_id }}"

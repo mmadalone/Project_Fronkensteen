@@ -16,6 +16,8 @@ blueprint:
 
     ### Recent changes
 
+    - **v11:** Error replies from the agent are no longer spoken
+
     - **v10:** Added minimum active presence input — requires a sensor to
       stay ON for a configurable duration before counting as genuine
       activity. Prevents brief sensor blips from cancelling escalation.
@@ -1098,6 +1100,16 @@ actions:
                   {% endif %}
               response_variable: llm_response
               continue_on_error: true
+            # An error reply carries its message as speech. It isn't text to relay (AP-94).
+            - alias: "Drop an error reply (the fixed text is used)"
+              if:
+                - condition: template
+                  value_template: >-
+                    {{ llm_response is not defined
+                       or (llm_response or {}).get('response', {}).get('response_type', '') == 'error' }}
+              then:
+                - variables:
+                    llm_response: {response: {speech: {plain: {}}}}
 
             - alias: "Parse LLM response with type safety — fall back to static on any failure"
               variables:

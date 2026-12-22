@@ -85,9 +85,9 @@ Pattern 1 of inter-agent communication. After Agent A responds to the user, anot
 - Home Assistant 2024.10.0+
 - Pyscript modules: `conversation_sensor` (fires `ai_conversation_response_ready`), `agent_dispatcher` (`dispatcher_resolve_engine`), `tts_queue` (`tts_queue_speak`), `agent_whisper`
 - `input_datetime.ai_banter_last_reaction` (cooldown tracking)
-- `input_boolean.ai_theatrical_mode_active` (theatrical mode guard)
+- `sensor.ai_theatrical_mode_active` (theatrical mode guard)
 - `input_text.ai_last_satellite` (satellite routing)
-- `input_boolean.ai_ducking_flag` (ducking state)
+- `sensor.ai_ducking_flag` (ducking state)
 - Refcount bypass scripts (claim + release)
 
 ## Installation
@@ -158,9 +158,9 @@ Pattern 1 of inter-agent communication. After Agent A responds to the user, anot
 | `cooldown_helper` | `input_datetime.ai_banter_last_reaction` | input_datetime for cooldown tracking |
 | `bypass_claim_script` | `script.refcount_bypass_claim` | Refcount claim script (turns off follow-me during banter) |
 | `bypass_release_script` | `script.refcount_bypass_release` | Refcount release script (restores follow-me after banter) |
-| `theatrical_mode_entity` | `input_boolean.ai_theatrical_mode_active` | Boolean tracking whether theatrical mode is running |
+| `theatrical_mode_entity` | `sensor.ai_theatrical_mode_active` | Boolean tracking whether theatrical mode is running |
 | `last_satellite_entity` | `input_text.ai_last_satellite` | Helper storing the last-active satellite entity_id |
-| `ducking_flag_entity` | `input_boolean.ai_ducking_flag` | Boolean tracking active volume ducking state |
+| `ducking_flag_entity` | `sensor.ai_ducking_flag` | Boolean tracking active volume ducking state |
 
 </details>
 
@@ -200,6 +200,7 @@ Default prompt:
 |-------|---------|-------------|
 | `enable_notify_threshold` | `false` | Gate TTS against active user's notification threshold preference |
 | `tts_priority` | `2` | Queue priority for banter (0=emergency, 4=low) |
+| `message_max_age` | `5` | "Too old after": an announcement that had to wait longer, for example during a phone call, is dropped. `house` = `input_number.ai_tts_max_age_minutes` (alerts never), `0` = never, or a number of minutes |
 | `bypass_ducking` | `false` | Skip volume ducking on other speakers during TTS |
 
 </details>
@@ -215,6 +216,7 @@ Default prompt:
 
 ## Changelog
 
+- **v2.3.0** (2026-12-20): No banter while announcements are held during a phone call (Gate 6b). New input `message_max_age` ("Too old after"): what had to wait too long during a phone call is dropped.
 - **v2.2.0** (2026-03-23): Gate 6 satellite idle check, Step 6h pre-TTS guard, direct-address prompt
 - **v2.1.0** (2026-03-20): Event-driven triggers, Step 0 eliminated
 - **v2.0.0** (2026-03-20): conversation.process + flexible agent pool

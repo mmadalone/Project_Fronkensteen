@@ -20,6 +20,8 @@ blueprint:
 
     ### Recent changes
 
+    - **v1.3:** The startup step also runs on Home Assistant before 2026.8 (its trigger never fired there)
+
     - **v1.2:** Refresh interval fires every N hours (it ran once a day at hour N)
 
     - **v1.1:** Queue sensors default to empty: re-pick them to keep queue refreshes
@@ -345,10 +347,9 @@ triggers:
     entity_id: !input tracking_enabled_entity
     to: "on"
 
-  # 6. HA start (fires after all integrations finish setup so pyscript
-  # services are guaranteed registered).
-  - trigger: event
-    event_type: homeassistant_started
+  # 6. HA start (fires once HA has started, on every version: AP-105).
+  - trigger: homeassistant
+    event: start
     id: ha_start
 
 # ── Conditions ──────────────────────────────────────────────────────────────

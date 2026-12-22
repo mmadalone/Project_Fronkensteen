@@ -104,6 +104,7 @@ calendar entity
 |-------|---------|-------------|
 | `enable_notify_threshold` | `false` | Gate TTS against the active user's notification threshold preference |
 | `tts_priority` | `2` | TTS queue priority (0=emergency, 1=alert, 2=normal, 3=low, 4=ambient) |
+| `message_max_age` | `house` | "Too old after": an announcement that had to wait longer, for example during a phone call, is dropped. `house` = `input_number.ai_tts_max_age_minutes` (alerts never), `0` = never, or a number of minutes |
 | `bypass_ducking` | `false` | Skip volume ducking on other speakers during TTS |
 
 </details>
@@ -129,6 +130,7 @@ calendar entity
 
 ## Changelog
 
+- **v1.2:** New input `message_max_age` ("Too old after"): what had to wait too long during a phone call is dropped.
 - **v1:** Initial blueprint -- replaces automation from ai_calendar_promotion.yaml
 
 ## Author

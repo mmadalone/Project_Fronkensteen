@@ -9,6 +9,8 @@ blueprint:
 
     ### Recent changes
 
+    - **v1.3:** Fix TTS step that also blocked the auto-downgrade (missing response_variable)
+
     - **v1.2:** Fix critical-alert L2 log, which errored and wrote nothing
 
     - **v1.1:** Six inputs were used in templates without being declared as
@@ -199,6 +201,7 @@ actions:
       - alias: "TTS cost alert"
         continue_on_error: true
         action: pyscript.tts_queue_speak
+        response_variable: _tts_result
         data:
           text: >-
             Attention. AI daily cost {{ _level | lower }}. Current spend is

@@ -1,5 +1,5 @@
 blueprint:
-  name: "Goodnight Negotiator (Hybrid) v8.9.0"
+  name: "Goodnight Negotiator (Hybrid) v8.9.1"
   description: >
     ![Image](https://raw.githubusercontent.com/mmadalone/Project_Fronkensteen/main/images/header/goodnight_negotiator_hybrid-header.jpeg)
 
@@ -8,6 +8,10 @@ blueprint:
     + Bedtime audio).
     Stage 3 supports: confirm, ask what to play, Music Assistant search (by category),
     Announce selection, then play.
+
+
+    V8.9.1 notes:
+    - fix: error replies from the agent are no longer spoken; the stage's fixed text is used.
 
 
     V8.9.0 notes (prompt externalization):
@@ -1307,6 +1311,16 @@ sequence:
                 context:
                 {{ context_block }}
             response_variable: open_llm
+          # An error reply carries its message as speech. It isn't text to relay (AP-94).
+          - alias: "Drop an error reply (the fixed text is used)"
+            if:
+              - condition: template
+                value_template: >-
+                  {{ open_llm is not defined
+                     or (open_llm or {}).get('response', {}).get('response_type', '') == 'error' }}
+            then:
+              - variables:
+                  open_llm: {response: {speech: {plain: {}}}}
 
           - alias: "Whisper — update self-awareness"
             action: pyscript.agent_whisper
@@ -1382,6 +1396,16 @@ sequence:
                         context:
                         {{ context_block }}
                     response_variable: s1_q
+                  # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                  - alias: "Drop an error reply (the fixed text is used)"
+                    if:
+                      - condition: template
+                        value_template: >-
+                          {{ s1_q is not defined
+                             or (s1_q or {}).get('response', {}).get('response_type', '') == 'error' }}
+                    then:
+                      - variables:
+                          s1_q: {response: {speech: {plain: {}}}}
                   - alias: "Set s1 q text and 3 more variables"
                     variables:
                       s1_q_text: "{{ s1_q.response.speech.plain.speech | default('turn off ' ~ s1_name ~ '?') }}"
@@ -1456,6 +1480,16 @@ sequence:
                               agent_id: "{{ agent_id }}"
                               text: "{{ _pfx }} {{ v_prompt_already_off }}"
                             response_variable: s1_state_no_resp
+                          # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                          - alias: "Drop an error reply (the fixed text is used)"
+                            if:
+                              - condition: template
+                                value_template: >-
+                                  {{ s1_state_no_resp is not defined
+                                     or (s1_state_no_resp or {}).get('response', {}).get('response_type', '') == 'error' }}
+                            then:
+                              - variables:
+                                  s1_state_no_resp: {response: {speech: {plain: {}}}}
                           - alias: "Stage 1: announce TV already off via satellite"
                             action: assist_satellite.announce
                             continue_on_error: true
@@ -1571,6 +1605,16 @@ sequence:
                               {{ v_prompt_unclear_skip }}
                             {% endif %}
                         response_variable: unclear_resp
+                      # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                      - alias: "Drop an error reply (the fixed text is used)"
+                        if:
+                          - condition: template
+                            value_template: >-
+                              {{ unclear_resp is not defined
+                                 or (unclear_resp or {}).get('response', {}).get('response_type', '') == 'error' }}
+                        then:
+                          - variables:
+                              unclear_resp: {response: {speech: {plain: {}}}}
                       - alias: "Stage 1: announce unclear response via satellite"
                         action: assist_satellite.announce
                         continue_on_error: true
@@ -1608,6 +1652,16 @@ sequence:
                           agent_id: "{{ agent_id }}"
                           text: "{{ _pfx }} {{ v_prompt_cancel }}"
                         response_variable: cancel_resp
+                      # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                      - alias: "Drop an error reply (the fixed text is used)"
+                        if:
+                          - condition: template
+                            value_template: >-
+                              {{ cancel_resp is not defined
+                                 or (cancel_resp or {}).get('response', {}).get('response_type', '') == 'error' }}
+                        then:
+                          - variables:
+                              cancel_resp: {response: {speech: {plain: {}}}}
                       - alias: "Stage 1: announce abort via satellite"
                         action: assist_satellite.announce
                         continue_on_error: true
@@ -1630,6 +1684,16 @@ sequence:
                       agent_id: "{{ agent_id }}"
                       text: "{{ _pfx }} {{ v_prompt_tv_stays_on }}"
                     response_variable: s1_no_resp
+                  # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                  - alias: "Drop an error reply (the fixed text is used)"
+                    if:
+                      - condition: template
+                        value_template: >-
+                          {{ s1_no_resp is not defined
+                             or (s1_no_resp or {}).get('response', {}).get('response_type', '') == 'error' }}
+                    then:
+                      - variables:
+                          s1_no_resp: {response: {speech: {plain: {}}}}
                   - alias: "Stage 1: announce TV stays on via satellite"
                     action: assist_satellite.announce
                     continue_on_error: true
@@ -1683,6 +1747,16 @@ sequence:
                                   agent_id: "{{ agent_id }}"
                                   text: "{{ _pfx }} {{ v_prompt_confirm_tv_off }}"
                                 response_variable: confirm_resp
+                              # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                              - alias: "Drop an error reply (the fixed text is used)"
+                                if:
+                                  - condition: template
+                                    value_template: >-
+                                      {{ confirm_resp is not defined
+                                         or (confirm_resp or {}).get('response', {}).get('response_type', '') == 'error' }}
+                                then:
+                                  - variables:
+                                      confirm_resp: {response: {speech: {plain: {}}}}
                               - alias: "Stage 1: announce completion via satellite"
                                 action: assist_satellite.announce
                                 continue_on_error: true
@@ -1739,6 +1813,16 @@ sequence:
                         context:
                         {{ context_block }}
                     response_variable: s2_q
+                  # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                  - alias: "Drop an error reply (the fixed text is used)"
+                    if:
+                      - condition: template
+                        value_template: >-
+                          {{ s2_q is not defined
+                             or (s2_q or {}).get('response', {}).get('response_type', '') == 'error' }}
+                    then:
+                      - variables:
+                          s2_q: {response: {speech: {plain: {}}}}
                   - alias: "Set s2 q text, s2 q retries left"
                     variables:
                       s2_q_text: "{{ s2_q.response.speech.plain.speech | default('turn off ' ~ s2_name ~ '?') }}"
@@ -1833,6 +1917,16 @@ sequence:
                               {{ v_prompt_unclear_skip }}
                             {% endif %}
                         response_variable: unclear_resp2
+                      # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                      - alias: "Drop an error reply (the fixed text is used)"
+                        if:
+                          - condition: template
+                            value_template: >-
+                              {{ unclear_resp2 is not defined
+                                 or (unclear_resp2 or {}).get('response', {}).get('response_type', '') == 'error' }}
+                        then:
+                          - variables:
+                              unclear_resp2: {response: {speech: {plain: {}}}}
                       - alias: "Stage 2: announce via satellite"
                         action: assist_satellite.announce
                         continue_on_error: true
@@ -1870,6 +1964,16 @@ sequence:
                           agent_id: "{{ agent_id }}"
                           text: "{{ _pfx }} {{ v_prompt_cancel }}"
                         response_variable: cancel_resp2
+                      # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                      - alias: "Drop an error reply (the fixed text is used)"
+                        if:
+                          - condition: template
+                            value_template: >-
+                              {{ cancel_resp2 is not defined
+                                 or (cancel_resp2 or {}).get('response', {}).get('response_type', '') == 'error' }}
+                        then:
+                          - variables:
+                              cancel_resp2: {response: {speech: {plain: {}}}}
                       - alias: "Stage 2: announce via satellite"
                         action: assist_satellite.announce
                         continue_on_error: true
@@ -1914,6 +2018,16 @@ sequence:
                                   agent_id: "{{ agent_id }}"
                                   text: "{{ _pfx }} {{ v_prompt_confirm_devices_off }}"
                                 response_variable: confirm_resp2
+                              # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                              - alias: "Drop an error reply (the fixed text is used)"
+                                if:
+                                  - condition: template
+                                    value_template: >-
+                                      {{ confirm_resp2 is not defined
+                                         or (confirm_resp2 or {}).get('response', {}).get('response_type', '') == 'error' }}
+                                then:
+                                  - variables:
+                                      confirm_resp2: {response: {speech: {plain: {}}}}
                               - alias: "Stage 2: announce via satellite"
                                 action: assist_satellite.announce
                                 continue_on_error: true
@@ -1972,6 +2086,16 @@ sequence:
                           agent_id: "{{ agent_id }}"
                           text: "{{ _pfx }} {{ v_prompt_ma_missing }}"
                         response_variable: ma_err_resp
+                      # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                      - alias: "Drop an error reply (the fixed text is used)"
+                        if:
+                          - condition: template
+                            value_template: >-
+                              {{ ma_err_resp is not defined
+                                 or (ma_err_resp or {}).get('response', {}).get('response_type', '') == 'error' }}
+                        then:
+                          - variables:
+                              ma_err_resp: {response: {speech: {plain: {}}}}
                       - alias: "Stage 3: announce via satellite"
                         action: assist_satellite.announce
                         continue_on_error: true
@@ -2045,6 +2169,16 @@ sequence:
                                 context:
                                 {{ context_block }}
                             response_variable: s3_swq
+                          # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                          - alias: "Drop an error reply (the fixed text is used)"
+                            if:
+                              - condition: template
+                                value_template: >-
+                                  {{ s3_swq is not defined
+                                     or (s3_swq or {}).get('response', {}).get('response_type', '') == 'error' }}
+                            then:
+                              - variables:
+                                  s3_swq: {response: {speech: {plain: {}}}}
                           - alias: "Set s3 swq text, s3 swq retries left"
                             variables:
                               s3_swq_text: "{{ s3_swq.response.speech.plain.speech | default('replace what is playing?') }}"
@@ -2139,6 +2273,16 @@ sequence:
                                               {{ v_prompt_unclear_skip }}
                                             {% endif %}
                                         response_variable: unclear_resp3
+                                      # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                                      - alias: "Drop an error reply (the fixed text is used)"
+                                        if:
+                                          - condition: template
+                                            value_template: >-
+                                              {{ unclear_resp3 is not defined
+                                                 or (unclear_resp3 or {}).get('response', {}).get('response_type', '') == 'error' }}
+                                        then:
+                                          - variables:
+                                              unclear_resp3: {response: {speech: {plain: {}}}}
                                       - alias: "Stage 3: announce via satellite"
                                         action: assist_satellite.announce
                                         continue_on_error: true
@@ -2176,6 +2320,16 @@ sequence:
                                   agent_id: "{{ agent_id }}"
                                   text: "{{ _pfx }} {{ v_prompt_cancel }}"
                                 response_variable: cancel_resp3
+                              # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                              - alias: "Drop an error reply (the fixed text is used)"
+                                if:
+                                  - condition: template
+                                    value_template: >-
+                                      {{ cancel_resp3 is not defined
+                                         or (cancel_resp3 or {}).get('response', {}).get('response_type', '') == 'error' }}
+                                then:
+                                  - variables:
+                                      cancel_resp3: {response: {speech: {plain: {}}}}
                               - alias: "Stage 3: announce via satellite"
                                 action: assist_satellite.announce
                                 continue_on_error: true
@@ -2296,6 +2450,16 @@ sequence:
                                               {{ v_prompt_unclear_skip }}
                                             {% endif %}
                                         response_variable: unclear_resp4
+                                      # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                                      - alias: "Drop an error reply (the fixed text is used)"
+                                        if:
+                                          - condition: template
+                                            value_template: >-
+                                              {{ unclear_resp4 is not defined
+                                                 or (unclear_resp4 or {}).get('response', {}).get('response_type', '') == 'error' }}
+                                        then:
+                                          - variables:
+                                              unclear_resp4: {response: {speech: {plain: {}}}}
                                       - alias: "Stage 3: announce via satellite"
                                         action: assist_satellite.announce
                                         continue_on_error: true
@@ -2333,6 +2497,16 @@ sequence:
                                   agent_id: "{{ agent_id }}"
                                   text: "{{ _pfx }} {{ v_prompt_cancel }}"
                                 response_variable: cancel_resp4
+                              # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                              - alias: "Drop an error reply (the fixed text is used)"
+                                if:
+                                  - condition: template
+                                    value_template: >-
+                                      {{ cancel_resp4 is not defined
+                                         or (cancel_resp4 or {}).get('response', {}).get('response_type', '') == 'error' }}
+                                then:
+                                  - variables:
+                                      cancel_resp4: {response: {speech: {plain: {}}}}
                               - alias: "Stage 3: announce via satellite"
                                 action: assist_satellite.announce
                                 continue_on_error: true
@@ -2421,6 +2595,16 @@ sequence:
                                   agent_id: "{{ agent_id }}"
                                   text: "{{ _pfx }} {{ v_prompt_cancel }}"
                                 response_variable: cancel_resp5
+                              # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                              - alias: "Drop an error reply (the fixed text is used)"
+                                if:
+                                  - condition: template
+                                    value_template: >-
+                                      {{ cancel_resp5 is not defined
+                                         or (cancel_resp5 or {}).get('response', {}).get('response_type', '') == 'error' }}
+                                then:
+                                  - variables:
+                                      cancel_resp5: {response: {speech: {plain: {}}}}
                               - alias: "Stage 3: announce via satellite"
                                 action: assist_satellite.announce
                                 continue_on_error: true
@@ -2455,6 +2639,16 @@ sequence:
                                   agent_id: "{{ agent_id }}"
                                   text: "{{ _pfx }} {{ v_prompt_no_speech }}"
                                 response_variable: empty_resp
+                              # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                              - alias: "Drop an error reply (the fixed text is used)"
+                                if:
+                                  - condition: template
+                                    value_template: >-
+                                      {{ empty_resp is not defined
+                                         or (empty_resp or {}).get('response', {}).get('response_type', '') == 'error' }}
+                                then:
+                                  - variables:
+                                      empty_resp: {response: {speech: {plain: {}}}}
                               - alias: "Stage 3: announce via satellite"
                                 action: assist_satellite.announce
                                 continue_on_error: true
@@ -2504,6 +2698,16 @@ sequence:
                                 - choose the best match available in music assistant providers for this query and category.
                                 - if artist/album/radio_mode not applicable, use "NA".
                             response_variable: s3_llm
+                          # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                          - alias: "Drop an error reply (the fixed text is used)"
+                            if:
+                              - condition: template
+                                value_template: >-
+                                  {{ s3_llm is not defined
+                                     or (s3_llm or {}).get('response', {}).get('response_type', '') == 'error' }}
+                            then:
+                              - variables:
+                                  s3_llm: {response: {speech: {plain: {}}}}
 
                           - alias: "Set s3 llm speech and 7 more variables"
                             variables:
@@ -2542,6 +2746,16 @@ sequence:
                                           agent_id: "{{ agent_id }}"
                                           text: "{{ _pfx }} {{ v_prompt_confirm_audio }}"
                                         response_variable: playing_resp
+                                      # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                                      - alias: "Drop an error reply (the fixed text is used)"
+                                        if:
+                                          - condition: template
+                                            value_template: >-
+                                              {{ playing_resp is not defined
+                                                 or (playing_resp or {}).get('response', {}).get('response_type', '') == 'error' }}
+                                        then:
+                                          - variables:
+                                              playing_resp: {response: {speech: {plain: {}}}}
                                       - alias: "Stage 3: announce via satellite"
                                         action: assist_satellite.announce
                                         continue_on_error: true
@@ -2662,6 +2876,16 @@ sequence:
                                       agent_id: "{{ agent_id }}"
                                       text: "{{ _pfx }} {{ v_prompt_nothing_found }}"
                                     response_variable: s3_notfound
+                                  # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                                  - alias: "Drop an error reply (the fixed text is used)"
+                                    if:
+                                      - condition: template
+                                        value_template: >-
+                                          {{ s3_notfound is not defined
+                                             or (s3_notfound or {}).get('response', {}).get('response_type', '') == 'error' }}
+                                    then:
+                                      - variables:
+                                          s3_notfound: {response: {speech: {plain: {}}}}
                                   - alias: "Stage 3: announce via satellite"
                                     action: assist_satellite.announce
                                     continue_on_error: true
@@ -2702,6 +2926,16 @@ sequence:
                 context:
                 {{ context_block }}
             response_variable: close_llm
+          # An error reply carries its message as speech. It isn't text to relay (AP-94).
+          - alias: "Drop an error reply (the fixed text is used)"
+            if:
+              - condition: template
+                value_template: >-
+                  {{ close_llm is not defined
+                     or (close_llm or {}).get('response', {}).get('response_type', '') == 'error' }}
+            then:
+              - variables:
+                  close_llm: {response: {speech: {plain: {}}}}
 
           - alias: "Whisper — update self-awareness"
             action: pyscript.agent_whisper

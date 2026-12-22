@@ -18,6 +18,11 @@ blueprint:
     - **QS-5 isolation:** individual memories private, couple memories shared
     - **Markdown reports:** auto-generate or on-demand via voice/dashboard
     - **All prompts configurable** via blueprint inputs
+
+    ### Recent changes
+    - **v1.1:** Fix TTS steps that stopped the session (missing response_variable)
+      and the listening loop, which ended at once; say goodbye to end a session
+    - **v1:** Initial version
   domain: automation
   homeassistant:
     min_version: 2025.4.0
@@ -443,7 +448,9 @@ blueprint:
 
         continuous_conversation_entity:
           name: Continuous conversation entity
-          description: Input boolean that keeps the mic cycling.
+          description: >-
+            Sensor that keeps the mic cycling while it is "on"
+            (sensor.ai_continuous_conversation_active). Must be a sensor.
           default: sensor.ai_continuous_conversation_active
           selector:
             entity:
@@ -642,9 +649,10 @@ actions:
         value_template: "{{ trigger.id == 'stop' }}"
     then:
       - alias: "Deactivate continuous conversation"
-        action: input_boolean.turn_off
-        target:
+        action: pyscript.set_sensor_value
+        data:
           entity_id: !input continuous_conversation_entity
+          value: "off"
         continue_on_error: true
       - alias: "Restore suppressed toggles"
         if:
@@ -851,9 +859,12 @@ actions:
 
   # ── Activate continuous conversation ──
   - alias: "2c · Activate continuous conversation"
-    action: input_boolean.turn_on
-    target:
+    action: pyscript.set_sensor_value
+    data:
       entity_id: !input continuous_conversation_entity
+      value: "on"
+      # A goodbye said to another satellite doesn't end this session.
+      attrs_json: "{{ {'satellite': satellite_entity, 'ended_by': ''} | to_json }}"
     continue_on_error: true
 
   # ── Ensure therapy toggle is ON (for handoff/schedule entries) ──
@@ -892,6 +903,7 @@ actions:
         value_template: "{{ opening_message | trim | length > 0 }}"
     then:
       - action: pyscript.tts_queue_speak
+        response_variable: _tts_result
         continue_on_error: true
         data:
           text: "{{ opening_message }}"
@@ -900,6 +912,7 @@ actions:
           target_mode: explicit
           target: "{{ speaker_entity }}"
           priority: 1
+          max_age_minutes: 2  # held during a phone call: useless once the moment has passed
           duck: "{{ not bypass_ducking }}"
           # Echoed back on tts_queue_item_completed so the wait below matches
           # THIS utterance rather than any queue activity.
@@ -976,6 +989,7 @@ actions:
         value_template: "{{ v_test_mode | bool(false) }}"
     then:
       - action: pyscript.tts_queue_speak
+        response_variable: _tts_result
         continue_on_error: true
         data:
           text: >-
@@ -988,6 +1002,7 @@ actions:
           target_mode: explicit
           target: "{{ speaker_entity }}"
           priority: 1
+          max_age_minutes: 2  # held during a phone call: useless once the moment has passed
           duck: "{{ not bypass_ducking }}"
           # Echoed back on tts_queue_item_completed so the wait below matches
           # THIS utterance rather than any queue activity.
@@ -1041,31 +1056,25 @@ actions:
           continue_on_timeout: true
 
         # A. Wait for conversation turn to finish
+        # 2 minutes: a whole turn, with a long answer (one measured 69.8 s).
         - alias: "A · Wait for turn to finish (satellite → idle)"
           wait_template: "{{ is_state(satellite_entity, 'idle') }}"
-          timeout: "00:01:00"
+          timeout: "00:02:00"
           continue_on_timeout: true
 
-        # B. No-speech detection
+        # B. Did anybody speak? Yes when the agent answered since the mic opened
+        #    (conversation_sensor.py updates that sensor on every answer). The old
+        #    test, "shorter than 12 s", ended a session after three short normal
+        #    exchanges and took a long silence for speech (AP-99, 2026-12-20).
         - alias: "B · No-speech detection (3 strikes = exit)"
           variables:
             no_speech_count: >-
-              {% set dur = as_timestamp(now()) - (mic_open_time | float(as_timestamp(now()))) %}
-              {% if dur < 12 %}
-                {{ no_speech_count | int(0) + 1 }}
-              {% else %}
+              {% set last = states.sensor.ai_last_conversation_response %}
+              {% if last and as_timestamp(last.last_updated) > mic_open_time | float(0) %}
                 0
+              {% else %}
+                {{ no_speech_count | int(0) + 1 }}
               {% endif %}
-
-        # C. Combined exit check
-        - condition: template
-          value_template: >-
-            {{ as_timestamp(now()) < loop_deadline | float
-               and no_speech_count | int(0) < 3
-               and tts_fail_count | int(0) < 3
-               and is_state(v_toggle, 'on')
-               and states(_continuous_conv) != 'off'
-               and (states('sensor.ai_llm_budget_remaining_pct') | float(100)) >= (v_budget_floor | float(20)) }}
 
         # D. Echo guard
         - alias: "D · Echo guard"
@@ -1077,8 +1086,18 @@ actions:
           wait_template: >-
             {{ states(speaker_entity) in ['idle', 'off', 'unavailable',
                'paused', 'unknown'] }}
-          timeout: "00:00:15"
+          timeout: "00:00:45"
           continue_on_timeout: true
+
+        # C. Combined exit check
+        - condition: template
+          value_template: >-
+            {{ as_timestamp(now()) < loop_deadline | float
+               and no_speech_count | int(0) < 3
+               and tts_fail_count | int(0) < 3
+               and is_state(v_toggle, 'on')
+               and states(_continuous_conv) != 'off'
+               and (states('sensor.ai_llm_budget_remaining_pct') | float(100)) >= (v_budget_floor | float(20)) }}
 
         # F. Record mic-open timestamp + cycle count
         - alias: "F · Record mic-open timestamp"
@@ -1096,6 +1115,7 @@ actions:
                    and loop_cycle_count | int(0) >= 1 }}
           then:
             - action: pyscript.tts_queue_speak
+              response_variable: _tts_result
               continue_on_error: true
               data:
                 text: "Test mode: single cycle complete. Ending session."
@@ -1104,6 +1124,7 @@ actions:
                 target_mode: explicit
                 target: "{{ speaker_entity }}"
                 priority: 1
+                max_age_minutes: 2  # held during a phone call: useless once the moment has passed
                 duck: "{{ not bypass_ducking }}"
                 # Echoed back on tts_queue_item_completed so the wait below
                 # matches THIS utterance rather than any queue activity.
@@ -1155,16 +1176,23 @@ actions:
               {% endif %}
               {% endif %}
 
-        # H. Reopen mic with updated ESP
-        - alias: "H · Reopen mic with therapy ESP"
-          action: assist_satellite.start_conversation
-          target:
-            entity_id: !input satellite
-          data:
-            start_media_id: "{{ v_silence_url }}"
-            preannounce: false
-            extra_system_prompt: "{{ therapy_esp }}"
-          continue_on_error: true
+        # H. Reopen the mic, unless it is open already: the satellite can do that
+        #    by itself after a question, and a second start would cut off the
+        #    answer. A precaution (seen in directly started conversations only).
+        - alias: "H · If the mic isn't open already"
+          if:
+            - condition: template
+              value_template: "{{ is_state(satellite_entity, 'idle') }}"
+          then:
+            - alias: "H · Reopen mic with therapy ESP"
+              action: assist_satellite.start_conversation
+              target:
+                entity_id: !input satellite
+              data:
+                start_media_id: "{{ v_silence_url }}"
+                preannounce: false
+                extra_system_prompt: "{{ therapy_esp }}"
+              continue_on_error: true
 
   # ══════════════════════════════════════════════════════════════════════
   # 5. SESSION END & CLEANUP
@@ -1197,9 +1225,10 @@ actions:
 
   # 5c. Deactivate continuous conversation
   - alias: "5c · Deactivate continuous conversation"
-    action: input_boolean.turn_off
-    target:
+    action: pyscript.set_sensor_value
+    data:
       entity_id: !input continuous_conversation_entity
+      value: "off"
     continue_on_error: true
 
   # 5d. Turn off therapy toggle

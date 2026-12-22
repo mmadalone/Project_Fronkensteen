@@ -3,7 +3,8 @@
 Uses the dispatcher cache for satellite discovery and era resolution.
 Trigger factory pattern (proven in duck_manager.py).
 
-On startup: sets all satellites to the era-correct pipeline immediately.
+On startup: sets all satellites to the era-correct pipeline immediately
+(not during a budget fallback; the idle triggers are registered either way).
 On idle transition: resets pipeline after each conversation ends.
 """
 import asyncio
@@ -119,10 +120,6 @@ async def _satellite_idle_startup():
     if state.get("input_boolean.ai_dispatcher_enabled") != "on":  # noqa: F821
         log.info("satellite_idle_reset: dispatcher disabled, skipping")  # noqa: F821
         return
-    if state.get("input_boolean.ai_budget_fallback_active") == "on":  # noqa: F821
-        log.info("satellite_idle_reset: startup skipped — budget fallback active")  # noqa: F821
-        return
-
     try:
         result = await service.call(  # noqa: F821
             "pyscript", "dispatcher_get_satellite_maps",
@@ -142,6 +139,15 @@ async def _satellite_idle_startup():
     for sat_entity in sat_map:
         sel = sat_map[sat_entity]
         _idle_triggers.append(_idle_trigger_factory(sat_entity, sel))
+
+    # During a budget fallback, leave the assistants alone. The triggers above
+    # check the fallback themselves and are needed again when it ends.
+    if state.get("input_boolean.ai_budget_fallback_active") == "on":  # noqa: F821
+        log.info(  # noqa: F821
+            "satellite_idle_reset: %d satellites registered, assistants "
+            "unchanged — budget fallback active", len(_idle_triggers),
+        )
+        return
 
     # Initial pipeline set — push era-correct persona to all satellites now
     display_name, era = await _get_era_display_name()

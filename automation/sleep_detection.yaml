@@ -11,6 +11,8 @@ blueprint:
     when a specific person is away).
 
     ### Recent changes
+    - **v1.1:** Fix the sleep flag, which never changed: wake-up time, log and
+      sleep lights work again
     - **v1:** Initial blueprint — replaces 3 automations from ai_sleep_detection.yaml
   domain: automation
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/sleep_detection.yaml
@@ -321,9 +323,10 @@ actions:
               {% endif %}
         sequence:
           - alias: "Set sleep detected flag"
-            action: input_boolean.turn_on
-            target:
+            action: pyscript.set_sensor_value
+            data:
               entity_id: !input sleep_detected_flag
+              value: "on"
           - alias: "Record sleep start time"
             action: input_datetime.set_datetime
             target:
@@ -342,9 +345,10 @@ actions:
             state: "on"
         sequence:
           - alias: "Clear sleep detected flag"
-            action: input_boolean.turn_off
-            target:
+            action: pyscript.set_sensor_value
+            data:
               entity_id: !input sleep_detected_flag
+              value: "off"
           - alias: "Record sleep end time"
             action: input_datetime.set_datetime
             target:
@@ -377,9 +381,10 @@ actions:
             id: false_positive
         sequence:
           - alias: "Clear sleep detected flag"
-            action: input_boolean.turn_off
-            target:
+            action: pyscript.set_sensor_value
+            data:
               entity_id: !input sleep_detected_flag
+              value: "off"
           - alias: "Wait before auto-reset"
             delay: "00:00:02"
           - alias: "Auto-reset false positive flag"

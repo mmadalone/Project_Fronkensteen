@@ -53,7 +53,7 @@ ai_escalation_request event
 - Agent whisper context injection after every escalation attempt
 - Prompt barrage: summons another agent with persona-specific prompt pools (configurable via pipe-delimited inputs), resolves their conversation engine, and plays their TTS response in their voice
 - Persona switch reuses `voice_handoff.yaml` via the handoff pending flag
-- Volume boost uses TTS priority 0 (emergency) at configurable volume
+- Volume boost uses TTS priority 0 (emergency) at configurable volume; the previous volume is restored afterwards
 - Map-based permission and probability lookups (no if/elif chains)
 - Music composition integration for play_media escalations (3-tier: library, compose, static fallback)
 

@@ -211,7 +211,7 @@ END
 
 | Input | Default | Description |
 |---|---|---|
-| `ducking_flag` | `input_boolean.ai_ducking_flag` | Ducking active flag |
+| `ducking_flag` | `sensor.ai_ducking_flag` | Ducking active flag |
 | `duck_guard_enabled` | `input_boolean.ai_duck_guard_enabled` | Duck guard toggle |
 | `dispatcher_enabled` | `input_boolean.ai_dispatcher_enabled` | Dispatcher toggle |
 

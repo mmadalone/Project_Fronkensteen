@@ -1,0 +1,853 @@
+blueprint:
+  name: "Device Rescue (v1.2.0)"
+  author: madalone
+  description: >-
+    # Device Rescue
+
+    Brings back a device that drops off the network, using remedies that do
+    not need its network: an infrared code, a smart plug, a relay.
+
+    1. All its sensors are unavailable: optional early warning, out loud.
+
+    2. Still gone: a second opinion confirms that the device is really
+    unreachable, so a Home Assistant or network problem restarts nothing.
+
+    3. The first (mild) remedy runs.
+
+    4. Still gone: the stronger remedies run in turn (e.g. a reboot, then a
+    power cycle), each after a fresh second opinion and at most once per so
+    many hours. One that ran too recently is skipped (or ends the rescue,
+    if you choose).
+
+    ### Scripts it can call
+
+    - **Second opinion** returns `confirmed` (true = really unreachable) and
+      optionally `answered` (false = it could not tell) and `detail` (a short
+      reason for the notification).
+
+    - **Is anyone affected** returns `affected` (true = speak the early
+      warning). Example: the film now playing is a file on that server.
+
+    - **Remedies** get `automatic: true`.
+
+    - **Announcement** gets `message`, `prompt` and `automatic`. Make it from
+      the Agent Announce blueprint.
+
+    An outage that began before Home Assistant started is not rescued.
+
+    ### Recent changes
+
+    - **v1.2.0:** Notification title and wording, skip-or-stop when a remedy
+      ran too recently, and whether to ask the second opinion again before
+      each stronger remedy are now settings.
+
+    - **v1.1.0:** Optional third remedy (last resort, e.g. power-cycle a smart
+      plug). A remedy that ran too recently is skipped instead of ending the
+      rescue.
+
+    - **v1.0.1:** Also says that the rescue failed, and notifies, when the
+      second remedy cannot run because it already ran recently.
+
+    - **v1.0.0:** Initial release.
+
+  domain: automation
+  source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/device_rescue.yaml
+  homeassistant:
+    min_version: "2025.7.0"
+
+  input:
+    # ===========================================================================
+    # ① DEVICE
+    # ===========================================================================
+    device:
+      name: "① Device"
+      icon: mdi:server-network
+      collapsed: false
+      description: >-
+        The device to watch.
+      input:
+        device_name:
+          name: "Device name"
+          description: >-
+            Used in notifications, e.g. file server.
+          default: "device"
+          selector:
+            text:
+
+        device_sensors:
+          name: "Sensors that become unavailable with the device"
+          description: >-
+            The device counts as unreachable when ALL of these are unavailable, and as back when ANY has a value. Pick two from different integrations.
+          default: []
+          selector:
+            entity:
+              multiple: true
+
+        rescue_delay:
+          name: "Start the rescue after"
+          description: >-
+            Time unreachable before anything is restarted. Leave room for a normal reboot and for the device's own recovery.
+          default: 180
+          selector:
+            number:
+              min: 60
+              max: 3600
+              step: 10
+              unit_of_measurement: "s"
+
+    # ===========================================================================
+    # ② SAFETY CHECKS
+    # ===========================================================================
+    safety:
+      name: "② Safety checks"
+      icon: mdi:shield-check
+      collapsed: true
+      description: >-
+        What must be true before anything is restarted.
+      input:
+        second_opinion_script:
+          name: "Second opinion script"
+          description: >-
+            Asks another device. Empty = no second opinion.
+          default: ""
+          selector:
+            entity:
+              domain: script
+
+        recheck_opinion:
+          name: "Ask the second opinion again before each stronger remedy"
+          description: >-
+            Off = only the first answer counts, and the stronger remedies follow without asking again.
+          default: true
+          selector:
+            boolean:
+
+        rescue_without_answer:
+          name: "Rescue even if the second opinion gives no answer"
+          description: >-
+            Off = nothing is restarted when the other device does not answer.
+          default: false
+          selector:
+            boolean:
+
+        must_be_available:
+          name: "Must be available"
+          description: >-
+            Entities that show your network works and the remedy can run, e.g. another computer and the infrared sender.
+          default: []
+          selector:
+            entity:
+              multiple: true
+
+        planned_scripts:
+          name: "Planned shutdown scripts"
+          description: >-
+            After one of these ran, there is no warning and no rescue for the time below.
+          default: []
+          selector:
+            entity:
+              domain: script
+              multiple: true
+
+        planned_minutes:
+          name: "Stay out of the way after a planned shutdown"
+          default: 20
+          selector:
+            number:
+              min: 0
+              max: 1440
+              step: 5
+              unit_of_measurement: "min"
+
+    # ===========================================================================
+    # ③ REMEDIES
+    # ===========================================================================
+    remedies:
+      name: "③ Remedies"
+      icon: mdi:medical-bag
+      collapsed: false
+      description: >-
+        What to try, and how long to wait for it to help.
+      input:
+        first_script:
+          name: "First remedy"
+          description: >-
+            Mild, e.g. restart the Wi-Fi. Empty = go straight to the second.
+          default: ""
+          selector:
+            entity:
+              domain: script
+
+        first_wait:
+          name: "Wait after the first remedy"
+          default: 300
+          selector:
+            number:
+              min: 30
+              max: 3600
+              step: 10
+              unit_of_measurement: "s"
+
+        second_script:
+          name: "Second remedy"
+          description: >-
+            Stronger, e.g. reboot. Empty = never.
+          default: ""
+          selector:
+            entity:
+              domain: script
+
+        second_wait:
+          name: "Wait after the second remedy"
+          default: 480
+          selector:
+            number:
+              min: 30
+              max: 3600
+              step: 10
+              unit_of_measurement: "s"
+
+        second_min_hours:
+          name: "Second remedy at most once per"
+          description: >-
+            Counts every run of that script, also by hand. 0 = no limit.
+          default: 6
+          selector:
+            number:
+              min: 0
+              max: 168
+              step: 1
+              unit_of_measurement: "h"
+
+        when_blocked:
+          name: "When a remedy ran too recently"
+          description: >-
+            Skip it and try the next one, or end the rescue there.
+          default: skip
+          selector:
+            select:
+              options:
+                - label: "Skip it, try the next"
+                  value: skip
+                - label: "End the rescue"
+                  value: stop
+
+        third_script:
+          name: "Third remedy (last resort)"
+          description: >-
+            E.g. power-cycle a smart plug. Runs if the second did not help, or could not run. Empty = never.
+          default: ""
+          selector:
+            entity:
+              domain: script
+
+        third_wait:
+          name: "Wait after the third remedy"
+          default: 300
+          selector:
+            number:
+              min: 30
+              max: 3600
+              step: 10
+              unit_of_measurement: "s"
+
+        third_min_hours:
+          name: "Third remedy at most once per"
+          description: >-
+            Counts every run of that script, also by hand. 0 = no limit.
+          default: 6
+          selector:
+            number:
+              min: 0
+              max: 168
+              step: 1
+              unit_of_measurement: "h"
+
+    # ===========================================================================
+    # ④ ANNOUNCEMENTS
+    # ===========================================================================
+    announcements:
+      name: "④ Announcements"
+      icon: mdi:account-voice
+      collapsed: true
+      description: >-
+        Spoken messages. With a prompt, the LLM writes the line and the text is the fallback. With an empty prompt, the text is spoken as it is. Quiet hours are set in the announcement script.
+      input:
+        announce_script:
+          name: "Announcement script"
+          description: >-
+            Empty = no spoken messages.
+          default: ""
+          selector:
+            entity:
+              domain: script
+
+        early_warning:
+          name: "Speak an early warning"
+          description: >-
+            Say that the device dropped out, before the rescue starts.
+          default: false
+          selector:
+            boolean:
+
+        early_delay:
+          name: "Early warning after"
+          description: >-
+            Also the moment the automation starts watching. Must be shorter than the rescue delay.
+          default: 30
+          selector:
+            number:
+              min: 5
+              max: 600
+              step: 5
+              unit_of_measurement: "s"
+
+        affected_script:
+          name: "Is anyone affected script"
+          description: >-
+            The early warning is spoken only if this says so. Empty = always.
+          default: ""
+          selector:
+            entity:
+              domain: script
+
+        manual_minutes:
+          name: "No early warning after a remedy ran"
+          description: >-
+            Keeps it quiet when you just restarted the device yourself.
+          default: 5
+          selector:
+            number:
+              min: 0
+              max: 120
+              step: 1
+              unit_of_measurement: "min"
+
+        early_text:
+          name: "Early warning text"
+          description: >-
+            Spoken as it is without a prompt.
+          default: "The device dropped out. I'm watching it."
+          selector:
+            text:
+              multiline: true
+
+        early_prompt:
+          name: "Early warning prompt"
+          description: >-
+            Empty = no LLM.
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+        announce_back:
+          name: "Say when it is back"
+          description: >-
+            After a rescue, or after an early warning was spoken.
+          default: true
+          selector:
+            boolean:
+
+        back_text:
+          name: "Back online text"
+          description: >-
+            Spoken as it is without a prompt.
+          default: "The device is back online."
+          selector:
+            text:
+              multiline: true
+
+        back_prompt:
+          name: "Back online prompt"
+          description: >-
+            Empty = no LLM.
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+        announce_failed:
+          name: "Say when the rescue failed"
+          description: >-
+            After the last remedy did not help.
+          default: true
+          selector:
+            boolean:
+
+        failed_text:
+          name: "Rescue failed text"
+          description: >-
+            Spoken as it is without a prompt.
+          default: "I could not bring the device back. It probably needs its power button."
+          selector:
+            text:
+              multiline: true
+
+        failed_prompt:
+          name: "Rescue failed prompt"
+          description: >-
+            Empty = no LLM. Best left empty: this message has to be clear.
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+    # ===========================================================================
+    # ⑤ NOTIFICATIONS
+    # ===========================================================================
+    notifications:
+      name: "⑤ Notifications"
+      icon: mdi:bell
+      collapsed: true
+      description: >-
+        Written record of what the rescue did.
+      input:
+        persistent:
+          name: "Persistent notification"
+          description: >-
+            Shown in Home Assistant.
+          default: true
+          selector:
+            boolean:
+
+        notify_service:
+          name: "Mobile notification service"
+          description: >-
+            E.g. notify.mobile_app_phone. Empty = none.
+          default: ""
+          selector:
+            text:
+
+        notify_title:
+          name: "Title"
+          description: >-
+            The texts below can use {name} (device name), {remedy} (the remedy that helped), {reason} and {entities}.
+          default: "Device rescue: {name}"
+          selector:
+            text:
+
+        note_recovered:
+          name: "Brought back"
+          default: "it was unreachable. {remedy} brought it back."
+          selector:
+            text:
+              multiline: true
+
+        note_network:
+          name: "Not started: network or remedy unavailable"
+          description: "{entities} = what was unavailable."
+          default: "unreachable, but these are unavailable too: {entities}. Nothing was restarted."
+          selector:
+            text:
+              multiline: true
+
+        note_not_confirmed:
+          name: "Not started: second opinion said no"
+          default: "unreachable from Home Assistant, but nothing was restarted: {reason}."
+          selector:
+            text:
+              multiline: true
+
+        note_stopped:
+          name: "Stopped: second opinion said no later"
+          default: "still unreachable, but nothing stronger was done: {reason}."
+          selector:
+            text:
+              multiline: true
+
+        note_failed:
+          name: "Failed"
+          description: "{reason} = why a remedy was skipped, in brackets, or nothing."
+          default: "still unreachable after every remedy{reason}. It probably needs someone to look at it."
+          selector:
+            text:
+              multiline: true
+
+mode: single
+max_exceeded: silent
+
+trigger_variables:
+  t_sensors: !input device_sensors
+
+variables:
+  v_sensors: !input device_sensors
+  v_name: !input device_name
+  v_rescue_delay: !input rescue_delay
+  v_opinion: !input second_opinion_script
+  v_no_answer_ok: !input rescue_without_answer
+  v_must: !input must_be_available
+  v_planned: !input planned_scripts
+  v_planned_min: !input planned_minutes
+  v_first: !input first_script
+  v_first_wait: !input first_wait
+  v_second: !input second_script
+  v_second_wait: !input second_wait
+  v_second_hours: !input second_min_hours
+  v_third: !input third_script
+  v_third_wait: !input third_wait
+  v_third_hours: !input third_min_hours
+  v_when_blocked: !input when_blocked
+  v_recheck: !input recheck_opinion
+  v_title: !input notify_title
+  v_note_recovered: !input note_recovered
+  v_note_network: !input note_network
+  v_note_not_confirmed: !input note_not_confirmed
+  v_note_stopped: !input note_stopped
+  v_note_failed: !input note_failed
+  v_say: !input announce_script
+  v_early: !input early_warning
+  v_early_delay: !input early_delay
+  v_affected: !input affected_script
+  v_manual_min: !input manual_minutes
+  v_early_text: !input early_text
+  v_early_prompt: !input early_prompt
+  v_back: !input announce_back
+  v_back_text: !input back_text
+  v_back_prompt: !input back_prompt
+  v_failed: !input announce_failed
+  v_failed_text: !input failed_text
+  v_failed_prompt: !input failed_prompt
+  v_persistent: !input persistent
+  v_notify: !input notify_service
+  v_note_id: "device_rescue_{{ this.entity_id | default('x') | replace('.', '_') }}"
+  impact: {}
+  opinion: {}
+
+triggers:
+  - alias: "All sensors of the device are unavailable"
+    trigger: template
+    value_template: >-
+      {{ t_sensors | count > 0
+         and t_sensors | select('is_state', 'unavailable') | list | count == t_sensors | count }}
+    for:
+      seconds: !input early_delay
+
+conditions:
+  - alias: "Not a planned shutdown"
+    condition: template
+    value_template: >-
+      {% set ns = namespace(ok=true) %}
+      {% for s in v_planned %}
+        {% set t = state_attr(s, 'last_triggered') %}
+        {% if t is not none and now() - t < timedelta(minutes=v_planned_min | float(20)) %}{% set ns.ok = false %}{% endif %}
+      {% endfor %}
+      {{ ns.ok }}
+
+actions:
+  # ── 1. Early warning ──
+  - alias: "1 · Is anyone affected?"
+    if:
+      - condition: template
+        value_template: "{{ v_early and v_say != '' and v_affected != '' }}"
+    then:
+      - action: "{{ v_affected }}"
+        response_variable: impact
+        continue_on_error: true
+
+  - variables:
+      warn: >-
+        {% set ns = namespace(manual=false) %}
+        {% for s in [v_first, v_second, v_third] if s != '' %}
+          {% set t = state_attr(s, 'last_triggered') %}
+          {% if t is not none and now() - t < timedelta(minutes=v_manual_min | float(5)) %}{% set ns.manual = true %}{% endif %}
+        {% endfor %}
+        {{ v_early and v_say != '' and not ns.manual
+           and (v_affected == '' or (impact is mapping and impact.get('affected', false) | bool(false))) }}
+
+  - if:
+      - condition: template
+        value_template: "{{ v_say != '' and warn }}"
+    then:
+      - action: script.turn_on
+        continue_on_error: true
+        target:
+          entity_id: "{{ v_say }}"
+        data:
+          variables:
+            message: "{{ v_early_text }}"
+            prompt: "{{ v_early_prompt }}"
+            automatic: true
+
+  # ── 2. Give it time to recover by itself ──
+  - alias: "2 · Wait for it to come back by itself"
+    wait_template: "{{ v_sensors | select('has_value') | list | count > 0 }}"
+    timeout:
+      seconds: "{{ [v_rescue_delay | int(180) - v_early_delay | int(30), 1] | max }}"
+    continue_on_timeout: true
+
+  - if:
+      - condition: template
+        value_template: "{{ wait.completed }}"
+    then:
+      - if:
+          - condition: template
+            value_template: "{{ v_say != '' and v_back and warn }}"
+        then:
+          - action: script.turn_on
+            continue_on_error: true
+            target:
+              entity_id: "{{ v_say }}"
+            data:
+              variables:
+                message: "{{ v_back_text }}"
+                prompt: "{{ v_back_prompt }}"
+                automatic: true
+      - stop: "It came back by itself"
+
+  # ── 3. Second opinion ──
+  - alias: "3 · Is the network itself working?"
+    if:
+      - condition: template
+        value_template: "{{ v_must | reject('has_value') | list | count > 0 }}"
+    then:
+      - variables:
+          note: >-
+            {{ v_note_network | replace('{name}', v_name) | replace('{entities}', v_must | reject('has_value') | join(', ')) }}
+      - if:
+          - condition: template
+            value_template: "{{ v_persistent }}"
+        then:
+          - action: persistent_notification.create
+            data:
+              notification_id: "{{ v_note_id }}"
+              title: "{{ v_title | replace('{name}', v_name) }}"
+              message: "{{ now().strftime('%H:%M') }}: {{ note }}"
+      - if:
+          - condition: template
+            value_template: "{{ v_notify | trim != '' }}"
+        then:
+          - action: "{{ v_notify | trim }}"
+            continue_on_error: true
+            data:
+              title: "{{ v_title | replace('{name}', v_name) }}"
+              message: "{{ note }}"
+      - stop: "The network or the remedy is not available"
+
+  - alias: "Ask for a second opinion"
+    variables:
+      opinion: {}
+  - if:
+      - condition: template
+        value_template: "{{ v_opinion != '' }}"
+    then:
+      - action: "{{ v_opinion }}"
+        response_variable: opinion
+        continue_on_error: true
+
+  - variables:
+      refusal: >-
+        {% set o = opinion if opinion is mapping else {} %}
+        {% if v_opinion == '' or o.get('confirmed', false) | bool(false) %}
+        {% elif not o.get('answered', 'confirmed' in o) | bool(false) %}{{ '' if v_no_answer_ok else o.get('detail') or 'the second opinion gave no answer' }}
+        {% else %}{{ o.get('detail') or 'the second opinion did not confirm it' }}
+        {% endif %}
+  - if:
+      - condition: template
+        value_template: "{{ refusal | default('', true) | string | trim != '' }}"
+    then:
+      - variables:
+          note: >-
+            {{ v_note_not_confirmed | replace('{name}', v_name) | replace('{reason}', refusal | trim) }}
+      - if:
+          - condition: template
+            value_template: "{{ v_persistent }}"
+        then:
+          - action: persistent_notification.create
+            data:
+              notification_id: "{{ v_note_id }}"
+              title: "{{ v_title | replace('{name}', v_name) }}"
+              message: "{{ now().strftime('%H:%M') }}: {{ note }}"
+      - if:
+          - condition: template
+            value_template: "{{ v_notify | trim != '' }}"
+        then:
+          - action: "{{ v_notify | trim }}"
+            continue_on_error: true
+            data:
+              title: "{{ v_title | replace('{name}', v_name) }}"
+              message: "{{ note }}"
+      - stop: "Not confirmed"
+
+  # ── 4. First remedy ──
+  - alias: "4 · First remedy"
+    if:
+      - condition: template
+        value_template: "{{ v_first != '' }}"
+    then:
+      - action: "{{ v_first }}"
+        continue_on_error: true
+        data:
+          automatic: true
+      - wait_template: "{{ v_sensors | select('has_value') | list | count > 0 }}"
+        timeout:
+          seconds: "{{ v_first_wait | int(300) }}"
+        continue_on_timeout: true
+      - if:
+          - condition: template
+            value_template: "{{ wait.completed }}"
+        then:
+          - variables:
+              note: >-
+                {{ v_note_recovered | replace('{name}', v_name) | replace('{remedy}', state_attr(v_first, 'friendly_name') or v_first) }}
+          - if:
+              - condition: template
+                value_template: "{{ v_persistent }}"
+            then:
+              - action: persistent_notification.create
+                data:
+                  notification_id: "{{ v_note_id }}"
+                  title: "{{ v_title | replace('{name}', v_name) }}"
+                  message: "{{ now().strftime('%H:%M') }}: {{ note }}"
+          - if:
+              - condition: template
+                value_template: "{{ v_notify | trim != '' }}"
+            then:
+              - action: "{{ v_notify | trim }}"
+                continue_on_error: true
+                data:
+                  title: "{{ v_title | replace('{name}', v_name) }}"
+                  message: "{{ note }}"
+          - if:
+              - condition: template
+                value_template: "{{ v_say != '' and v_back }}"
+            then:
+              - action: script.turn_on
+                continue_on_error: true
+                target:
+                  entity_id: "{{ v_say }}"
+                data:
+                  variables:
+                    message: "{{ v_back_text }}"
+                    prompt: "{{ v_back_prompt }}"
+                    automatic: true
+          - stop: "Recovered by the first remedy"
+
+  # ── 5. Stronger remedies, in order ──
+  - variables:
+      remedies: >-
+        {{ [ {'script': v_second, 'wait': v_second_wait | int(480), 'hours': v_second_hours | float(6)},
+             {'script': v_third, 'wait': v_third_wait | int(300), 'hours': v_third_hours | float(6)} ]
+           | selectattr('script', 'ne', '') | list }}
+      outcome: "none"
+      used: ""
+      reason: ""
+
+  - alias: "5 · Stronger remedies, in order"
+    repeat:
+      for_each: "{{ remedies }}"
+      sequence:
+        - if:
+            - condition: template
+              value_template: "{{ outcome == 'none' }}"
+          then:
+            - variables:
+                r_name: "{{ state_attr(repeat.item.script, 'friendly_name') or repeat.item.script }}"
+                r_recent: >-
+                  {% set last = state_attr(repeat.item.script, 'last_triggered') %}
+                  {{ last is not none and now() - last < timedelta(hours=repeat.item.hours | float(6)) }}
+            - if:
+                - condition: template
+                  value_template: "{{ r_recent | bool(false) }}"
+              then:
+                # Ran too recently: skip it and try the next one, or end the rescue
+                - variables:
+                    reason: >-
+                      {{ (reason ~ '; ' if reason else '') ~ r_name ~ ' already ran in the last ' ~ (repeat.item.hours | int(6)) ~ ' hours' }}
+                    outcome: "{{ 'failed' if v_when_blocked == 'stop' else 'none' }}"
+              else:
+                - variables:
+                    opinion: {}
+                - if:
+                    - condition: template
+                      value_template: "{{ v_opinion != '' and v_recheck }}"
+                  then:
+                    - action: "{{ v_opinion }}"
+                      response_variable: opinion
+                      continue_on_error: true
+                - variables:
+                    refusal: >-
+                      {% set o = opinion if opinion is mapping else {} %}
+                      {% if v_opinion == '' or not v_recheck or o.get('confirmed', false) | bool(false) %}
+                      {% elif not o.get('answered', 'confirmed' in o) | bool(false) %}{{ '' if v_no_answer_ok else o.get('detail') or 'the second opinion gave no answer' }}
+                      {% else %}{{ o.get('detail') or 'the second opinion did not confirm it' }}
+                      {% endif %}
+                - if:
+                    - condition: template
+                      value_template: "{{ refusal | default('', true) | string | trim != '' }}"
+                  then:
+                    - variables:
+                        outcome: "refused"
+                        reason: "{{ refusal | trim }}"
+                  else:
+                    - action: "{{ repeat.item.script }}"
+                      continue_on_error: true
+                      data:
+                        automatic: true
+                    - wait_template: "{{ v_sensors | select('has_value') | list | count > 0 }}"
+                      timeout:
+                        seconds: "{{ repeat.item.wait | int(300) }}"
+                      continue_on_timeout: true
+                    - if:
+                        - condition: template
+                          value_template: "{{ wait.completed }}"
+                      then:
+                        - variables:
+                            outcome: "recovered"
+                            used: "{{ r_name }}"
+
+  # ── 6. Report ──
+  - variables:
+      outcome: "{{ 'failed' if outcome == 'none' else outcome }}"
+  - variables:
+      note: >-
+        {% if outcome == 'recovered' %}{{ v_note_recovered | replace('{name}', v_name) | replace('{remedy}', used) }}
+        {% elif outcome == 'refused' %}{{ v_note_stopped | replace('{name}', v_name) | replace('{reason}', reason) }}
+        {% else %}{{ v_note_failed | replace('{name}', v_name) | replace('{reason}', ' (' ~ reason ~ ')' if reason else '') }}
+        {% endif %}
+  - if:
+      - condition: template
+        value_template: "{{ v_persistent }}"
+    then:
+      - action: persistent_notification.create
+        data:
+          notification_id: "{{ v_note_id }}"
+          title: "{{ v_title | replace('{name}', v_name) }}"
+          message: "{{ now().strftime('%H:%M') }}: {{ note | trim }}"
+  - if:
+      - condition: template
+        value_template: "{{ v_notify | trim != '' }}"
+    then:
+      - action: "{{ v_notify | trim }}"
+        continue_on_error: true
+        data:
+          title: "{{ v_title | replace('{name}', v_name) }}"
+          message: "{{ note | trim }}"
+
+  - if:
+      - condition: template
+        value_template: "{{ v_say != '' and outcome == 'recovered' and v_back }}"
+    then:
+      - action: script.turn_on
+        continue_on_error: true
+        target:
+          entity_id: "{{ v_say }}"
+        data:
+          variables:
+            message: "{{ v_back_text }}"
+            prompt: "{{ v_back_prompt }}"
+            automatic: true
+
+  - if:
+      - condition: template
+        value_template: "{{ v_say != '' and outcome == 'failed' and v_failed }}"
+    then:
+      - action: script.turn_on
+        continue_on_error: true
+        target:
+          entity_id: "{{ v_say }}"
+        data:
+          variables:
+            message: "{{ v_failed_text }}"
+            prompt: "{{ v_failed_prompt }}"
+            automatic: true

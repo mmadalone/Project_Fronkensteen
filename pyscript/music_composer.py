@@ -1211,7 +1211,9 @@ async def _scan_library(
 
 # ── Services ─────────────────────────────────────────────────────────────────
 
-@service(supports_response="only")  # noqa: F821
+# "optional", not "only": blueprints call it without asking for the reply, and "only"
+# stops their whole run, even with continue_on_error (AP-61, AP-92).
+@service(supports_response="optional")  # noqa: F821
 async def music_compose(
     agent: str = "rick",
     content_type: str = "theme",
@@ -1388,7 +1390,9 @@ async def music_compose(
     }
 
 
-@service(supports_response="only")  # noqa: F821
+# "optional", not "only": blueprints call it without asking for the reply, and "only"
+# stops their whole run, even with continue_on_error (AP-61, AP-92).
+@service(supports_response="optional")  # noqa: F821
 async def music_compose_local(
     agent: str = "rick",
     content_type: str = "variation",
@@ -1895,7 +1899,9 @@ async def music_library_list(
     return {"status": "ok", "compositions": items, "count": len(items)}
 
 
-@service(supports_response="only")  # noqa: F821
+# "optional", not "only": blueprints call it without asking for the reply, and "only"
+# stops their whole run, even with continue_on_error (AP-61, AP-92).
+@service(supports_response="optional")  # noqa: F821
 async def music_library_play(
     library_id: str = "", search: str = "",
     player: str = "", volume: float = 0,

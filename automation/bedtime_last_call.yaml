@@ -20,6 +20,7 @@ blueprint:
     false triggers from brief walk-throughs.
 
     ### Recent changes
+    - **v2.3:** Error replies from the agent are no longer spoken
     - **v2.2:** Audit remediation — added user_name input (removed hardcoded name),
       TTS empty-entity guards, continue_on_error on TTS actions, follow-up script
       empty-entity guard, sensor_context whitespace cleanup
@@ -682,6 +683,16 @@ actions:
         {% endif %}
         {% endif %}
     response_variable: ai_result
+  # An error reply carries its message as speech. It isn't text to relay (AP-94).
+  - alias: "Drop an error reply (the fixed text is used)"
+    if:
+      - condition: template
+        value_template: >-
+          {{ ai_result is not defined
+             or (ai_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+    then:
+      - variables:
+          ai_result: {response: {speech: {plain: {}}}}
 
   - alias: "Extract message from LLM response — fallback if unavailable"
     variables:

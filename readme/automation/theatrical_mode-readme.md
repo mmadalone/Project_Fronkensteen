@@ -215,7 +215,7 @@ Entry Points                          Orchestration
 |-------|---------|-------------|
 | `bypass_claim_script` | `script.refcount_bypass_claim` | Follow-me bypass during exchange |
 | `bypass_release_script` | `script.refcount_bypass_release` | Release bypass after exchange |
-| `theatrical_mode_active_entity` | `input_boolean.ai_theatrical_mode_active` | Boolean tracking active exchange state |
+| `theatrical_mode_active_entity` | `sensor.ai_theatrical_mode_active` | Boolean tracking active exchange state |
 
 </details>
 
@@ -232,6 +232,7 @@ Entry Points                          Orchestration
 
 ## Changelog
 
+- **v1.1:** Error replies from the agent are no longer spoken. The native fallback works with a sensor or an `input_boolean` as its active entity.
 - **v1.0:** Initial implementation. 6-phase build with plan audit corrections (C1–C3, H1–H5, M1–M5). 40 blueprint knobs, 3 interrupt modes, 3 context modes, spatial staging, banter escalation, own pipeline cache.
 
 ## Author

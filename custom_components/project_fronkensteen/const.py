@@ -170,8 +170,10 @@ BLUEPRINT_AUTOMATION_FILES = {
     "calendar_alarm.yaml": "core",
     "calendar_pre_event_reminder.yaml": "core",
     "circadian_lighting.yaml": "core",
+    "coffee_ready.yaml": "core",
     "coming_home.yaml": "core",
     "device_power_cycle.yaml": "core",
+    "device_rescue.yaml": "core",
     "dispatcher_profile.yaml": "core",
     "follow_me_refcount_watchdog.yaml": "core",
     "llm_alarm.yaml": "core",
@@ -186,6 +188,7 @@ BLUEPRINT_AUTOMATION_FILES = {
     "system_recovery_alert.yaml": "core",
     "temp_hub.yaml": "core",
     "ups_notify.yaml": "core",
+    "ups_power_cut.yaml": "core",
     "va_confirmation_dialog.yaml": "core",
     # Voice Pipeline
     "assist_tts_reroute.yaml": "voice",
@@ -258,8 +261,10 @@ BLUEPRINT_AUTOMATION_FILES = {
 
 BLUEPRINT_SCRIPT_FILES = {
     # Core
+    "agent_announce.yaml": "core",
     "agent_randomizer.yaml": "core",
     "device_power_cycle_script.yaml": "core",
+    "device_power_on.yaml": "core",
     "media_play_at_volume.yaml": "core",
     "mobile_action_toggle.yaml": "core",
     "notification_replay.yaml": "core",

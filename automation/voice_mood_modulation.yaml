@@ -246,14 +246,14 @@ triggers:
   - trigger: time_pattern
     hours: "/1"
   # Startup. MUST be the `homeassistant` trigger platform, NOT a generic event
-  # trigger on `homeassistant_started`: HA attaches automation triggers AT that
-  # event, so a generic event trigger misses the very event that arms it —
-  # verified 2026-08-14 (manual event fire worked, boot did not).
-  # The `homeassistant`/start platform is special-cased and fires reliably.
-  # It fires EARLY though, before pyscript registers services — which is what the
+  # trigger on `homeassistant_started`: before HA 2026.8 automation triggers are
+  # armed AT that event, so a generic event trigger misses it (verified
+  # 2026-08-14: manual event fire worked, boot did not). AP-105.
+  # The `homeassistant`/start platform fires once HA has started, on every
+  # version. pyscript may not have registered its services yet — which is what the
   # `wait_template` readiness guard in `actions:` below exists to absorb.
-  - trigger: event
-    event_type: homeassistant_started
+  - trigger: homeassistant
+    event: start
 
 variables:
   v_agent: !input agent_name

@@ -6,6 +6,13 @@ blueprint:
     ai_theatrical_request event. Each agent speaks in character via
     their own TTS voice, optionally on different physical speakers
     for spatial staging. Foundation: Pattern 1 (Reactive Banter).
+
+    ### Recent changes
+
+    - **v1.1:** Error replies from the agent are no longer spoken; the native
+      fallback runs again when its active entity is a sensor
+
+    - **v1:** Earlier changes are in the git history
   domain: automation
   author: madalone
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/theatrical_mode.yaml
@@ -766,10 +773,22 @@ action:
           - condition: template
             value_template: "{{ v_conversation_agent | length > 0 }}"
         then:
+          - alias: "Native fallback \u2014 active entity"
+            variables:
+              v_active_entity: !input theatrical_mode_active_entity
           - alias: "Native fallback \u2014 activate"
-            action: input_boolean.turn_on
-            target:
-              entity_id: !input theatrical_mode_active_entity
+            if:
+              - condition: template
+                value_template: "{{ (v_active_entity | string).startswith('sensor.') }}"
+            then:
+              - action: pyscript.set_sensor_value
+                data:
+                  entity_id: "{{ v_active_entity }}"
+                  value: "on"
+            else:
+              - action: input_boolean.turn_on
+                target:
+                  entity_id: "{{ v_active_entity }}"
           - alias: "Native fallback \u2014 repeat loop"
             repeat:
               count: "{{ v_turn_limit | int(6) }}"
@@ -784,6 +803,16 @@ action:
                       {{ v_native_fallback_prompt }}
                   response_variable: native_result
                   continue_on_error: true
+                # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                - alias: "Drop an error reply (the fixed text is used)"
+                  if:
+                    - condition: template
+                      value_template: >-
+                        {{ native_result is not defined
+                           or (native_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+                  then:
+                    - variables:
+                        native_result: {response: {speech: {plain: {}}}}
                 - variables:
                     native_speech: >-
                       {{ (native_result | default({})).get('response', {})
@@ -801,6 +830,7 @@ action:
                         target: "{{ satellite_speaker_entity }}"
                         announce: true
                         priority: 2
+                        max_age_minutes: 2  # held during a phone call: useless once the moment has passed
                         duck: "{{ not bypass_ducking }}"
                         metadata:
                           source: theatrical_native
@@ -814,9 +844,18 @@ action:
                     - delay:
                         seconds: "{{ v_inter_turn_pause | float(0.8) }}"
           - alias: "Native fallback \u2014 deactivate"
-            action: input_boolean.turn_off
-            target:
-              entity_id: !input theatrical_mode_active_entity
+            if:
+              - condition: template
+                value_template: "{{ (v_active_entity | string).startswith('sensor.') }}"
+            then:
+              - action: pyscript.set_sensor_value
+                data:
+                  entity_id: "{{ v_active_entity }}"
+                  value: "off"
+            else:
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: "{{ v_active_entity }}"
 
   # ── Release refcount bypass ──
   - alias: "Step 5 \u2014 Release follow-me bypass"

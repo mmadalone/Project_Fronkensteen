@@ -30,6 +30,15 @@ blueprint:
     via TTS. Uses conversation.process for full agent personality + hot context.
     Tool-suppression prefix prevents re-entry. Per-satellite instances.
     Foundation for Pattern 4 (Theatrical Mode).
+
+    ### Recent changes
+
+    - **v2.3.0:** No banter while announcements are held during a phone call;
+      new setting "Too old after" (5 minutes)
+
+    - **v2.2.1:** Error replies from the agent are dropped, not spoken
+
+    - **v2.2.0:** Satellite idle check and pre-TTS guard
   domain: automation
   author: madalone
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/reactive_banter.yaml
@@ -487,6 +496,32 @@ blueprint:
               max: 4
               step: 1
 
+        message_max_age:
+          name: Too old after (minutes)
+          description: >-
+            An announcement that has to wait, for example while somebody is on
+            the phone, is dropped when it is older than this. "Use the
+            house-wide setting" follows the AI TTS Too Old After helper;
+            alerts (priority 0 and 1) are then never too old. Pick a value or
+            type a number of minutes.
+          default: "5"
+          selector:
+            select:
+              custom_value: true
+              options:
+                - label: "Use the house-wide setting"
+                  value: house
+                - label: "5 minutes"
+                  value: "5"
+                - label: "15 minutes"
+                  value: "15"
+                - label: "30 minutes"
+                  value: "30"
+                - label: "60 minutes"
+                  value: "60"
+                - label: "Never too old"
+                  value: "0"
+
         bypass_ducking:
           name: Bypass volume ducking
           description: >
@@ -629,6 +664,12 @@ conditions:
     state: "off"
 
   # ── Gate 7: Satellite not in active voice session ──
+  - alias: "Gate 6b — Speech isn't held during a phone call"
+    condition: template
+    value_template: >-
+      {{ not (is_state('sensor.ai_phone_call_active', 'on')
+              and is_state('input_boolean.ai_phone_call_defer_tts', 'on')) }}
+
   - alias: "Gate 7 — Satellite idle check"
     condition: template
     value_template: >-
@@ -823,6 +864,16 @@ action:
     data:
       agent_id: "{{ agent_b_engine }}"
       text: "{{ rendered_prompt }}"
+  # An error reply carries its message as speech. It isn't text to relay (AP-94).
+  - alias: "Drop an error reply (the fixed text is used)"
+    if:
+      - condition: template
+        value_template: >-
+          {{ agent_b_response is not defined
+             or (agent_b_response or {}).get('response', {}).get('response_type', '') == 'error' }}
+    then:
+      - variables:
+          agent_b_response: {response: {speech: {plain: {}}}}
 
   # ── Step 6: Extract speech from response ──
   - alias: "Step 6 — Extract banter text"
@@ -958,6 +1009,7 @@ action:
       text: "{{ banter_text }}"
       voice: "{{ agent_b_tts_engine }}"
       priority: "{{ tts_priority_val | int(2) }}"
+      max_age_minutes: !input message_max_age
       target_mode: "{{ tts_target_mode_val }}"
       target: "{{ tts_speaker_entity if tts_target_mode_val == 'explicit' else '' }}"
       announce: true

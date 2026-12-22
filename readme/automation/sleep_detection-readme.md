@@ -135,6 +135,7 @@ Detects sleep from sustained presence in a bed zone. Manages the full lifecycle:
 
 ## Changelog
 
+- **v1.1:** The sleep flag changes again (it was switched with `input_boolean` although it is a sensor since March 2026): wake-up time, sleep log and sleep lights work again. `sleep_detected_flag` must be a sensor.
 - **v1:** Initial blueprint -- replaces 3 automations from `ai_sleep_detection.yaml`
 
 ## Author

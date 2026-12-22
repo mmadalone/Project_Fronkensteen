@@ -13,6 +13,8 @@ blueprint:
 
     ### Recent changes
 
+    - **v1.1:** Fix the bedtime signal, which never changed
+
     - **v1:** Initial version — preset media, fixed countdown, full device stack'
   domain: script
   source_url: "https://github.com/mmadalone/Project_Fronkensteen/blob/main/script/bedtime_routine_core.yaml"
@@ -350,7 +352,7 @@ blueprint:
       input:
         bedtime_active_entity:
           name: "Bedtime active entity"
-          description: "Boolean signalling routine is running. Suppresses naggers."
+          description: "Sensor that is on while the routine is running. Suppresses naggers."
           default: sensor.ai_bedtime_active
           selector:
             entity:
@@ -471,9 +473,10 @@ variables:
 sequence:
   # ── 1. Bedtime flag ON (AP-06: cleanup at step 15) ─────────────────────
   - alias: "1. Set bedtime_active ON"
-    action: input_boolean.turn_on
-    target:
+    action: pyscript.set_sensor_value
+    data:
       entity_id: "{{ v_bedtime_active }}"
+      value: "on"
 
   # ── 2. Agent resolution ────────────────────────────────────────────────
   - alias: "2a. Dispatch agent (if enabled)"
@@ -831,6 +834,7 @@ sequence:
 
   # ── 15. Cleanup (AP-06: guaranteed — all prior steps continue_on_error) ─
   - alias: "15. Cleanup"
-    action: input_boolean.turn_off
-    target:
+    action: pyscript.set_sensor_value
+    data:
       entity_id: "{{ v_bedtime_active }}"
+      value: "off"

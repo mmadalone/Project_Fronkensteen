@@ -18,7 +18,8 @@ WHAT IS SCANNED
 
   - Python: string constants, minus docstrings (f-string literal parts too).
   - YAML: keys and string values, minus human-readable text (description,
-    example, name, alias, title, friendly_name) and service calls (action,
+    example, name, alias, title, friendly_name), event types (event_type:
+    timer.finished is an event, never an entity) and service calls (action,
     service). A service call is still checked when it targets script.* or
     notify.*, which name one household's scripts and devices.
 
@@ -73,6 +74,7 @@ ALLOWLIST: dict[str, str] = {
     "sun.sun": "created by the sun integration, part of default_config",
     "zone.home": "always exists",
     "conversation.home_assistant": "Home Assistant's built-in Assist agent",
+    "conversation.fronkensteen_dispatcher": "this project's own conversation agent (conversation.py in the component)",
     "tts.home_assistant_cloud": "fixed entity ID of Home Assistant Cloud TTS",
     "stt.home_assistant_cloud": "fixed entity ID of Home Assistant Cloud STT",
     "update.home_assistant_core_update": "Home Assistant's own Core update entity",
@@ -132,6 +134,7 @@ FILE_EXTENSIONS = {"py", "yaml", "yml", "json", "js", "md", "txt", "db", "log",
                    "png", "jpg", "jpeg", "csv", "html", "sh", "template"}
 JINJA_COMMENT = re.compile(r"\{#.*?#\}", re.DOTALL)
 TEXT_KEYS = {"description", "example", "name", "alias", "title", "friendly_name"}
+EVENT_KEYS = {"event_type"}
 SERVICE_KEYS = {"action", "service"}
 
 
@@ -203,7 +206,7 @@ def yaml_strings(node, key=None) -> list[tuple[int, int, str]]:
         for k_node, v_node in node.value:
             k = k_node.value if isinstance(k_node, yaml.ScalarNode) else None
             if isinstance(k, str):
-                if k in TEXT_KEYS:
+                if k in TEXT_KEYS or k in EVENT_KEYS:
                     continue
                 out.append((*_span(k_node), k))
             out.extend(yaml_strings(v_node, k))

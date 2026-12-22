@@ -30,6 +30,12 @@ blueprint:
     - `ai_predicted_wake_time` is set by `predictive_schedule.py`
     - `ai_context_work_day_tomorrow` is set by `calendar_promote.py`
 
+    ### Recent changes
+
+    - **v1.2:** Error replies from the agent are no longer spoken
+    - **v1.1:** Fix cached wake melody that stopped the alarm (missing response_variable)
+    - **v1:** Initial version
+
   domain: automation
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/calendar_alarm.yaml
   homeassistant:
@@ -578,6 +584,16 @@ actions:
               text: "[ALARM — do NOT call any functions or tools. Respond only with speech text, no actions.] {{ v_llm_wake_prompt | default('') | string }}"
             response_variable: wake_llm
             continue_on_error: true
+          # An error reply carries its message as speech. It isn't text to relay (AP-94).
+          - alias: "Drop an error reply (the fixed text is used)"
+            if:
+              - condition: template
+                value_template: >-
+                  {{ wake_llm is not defined
+                     or (wake_llm or {}).get('response', {}).get('response_type', '') == 'error' }}
+            then:
+              - variables:
+                  wake_llm: {response: {speech: {plain: {}}}}
 
           - alias: "Extract LLM response (fall back to static)"
             variables:
@@ -655,6 +671,7 @@ actions:
                               {{ (melody_result | default({})).get('file_path', '') | length > 0 }}
                         sequence:
                           - action: pyscript.tts_queue_speak
+                            response_variable: _tts
                             data:
                               media_file: "{{ melody_result.file_path }}"
                               target: "{{ speaker_entity | default('') }}"

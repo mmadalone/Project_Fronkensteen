@@ -1,5 +1,5 @@
 blueprint:
-  name: "Charge reminder – persona-aware battery nudges (v12)"
+  name: "Charge reminder – persona-aware battery nudges (v15)"
   author: madalone
   description: >
     # Charge Reminder – persona-aware battery nudges
@@ -17,6 +17,11 @@ blueprint:
     editable prompt/factual message, reminder count, and dedup window.
 
     ### Recent changes
+    - **v15:** The startup step also runs on Home Assistant before 2026.8 (its trigger never fired there)
+    - **v14:** New setting "Too old after": reminders held during a phone
+      call are dropped when they are too old
+    - **v13:** Error replies from the agent are no longer spoken; the
+      speaker's volume is put back after the reminder
     - **v12:** The `tts_speak` delivery backend can now speak with a
       chosen Home Assistant Cloud (Azure neural) voice. Two new inputs
       under section ④: `tts_voice` — a dropdown of common
@@ -408,6 +413,32 @@ blueprint:
                 - value: notify
                   label: "notify service (no TTS)"
 
+        message_max_age:
+          name: Too old after (minutes)
+          description: >-
+            An announcement that has to wait, for example while somebody is on
+            the phone, is dropped when it is older than this. "Use the
+            house-wide setting" follows the AI TTS Too Old After helper;
+            alerts (priority 0 and 1) are then never too old. Pick a value or
+            type a number of minutes.
+          default: house
+          selector:
+            select:
+              custom_value: true
+              options:
+                - label: "Use the house-wide setting"
+                  value: house
+                - label: "5 minutes"
+                  value: "5"
+                - label: "15 minutes"
+                  value: "15"
+                - label: "30 minutes"
+                  value: "30"
+                - label: "60 minutes"
+                  value: "60"
+                - label: "Never too old"
+                  value: "0"
+
         satellite_entity:
           name: Assist Satellite
           description: >
@@ -510,8 +541,9 @@ blueprint:
         tts_volume:
           name: TTS volume
           description: >
-            Volume set on speaker for TTS delivery. The previous volume
-            is captured and restored automatically. 0 = disabled.
+            Volume set on the speaker for the reminder. The previous volume
+            is restored a few seconds after it ends. 0 = disabled. Only used
+            by the `pyscript_queue` delivery backend.
           default: 0.0
           selector:
             number:
@@ -1015,11 +1047,11 @@ triggers:
     below: !input charge_resume_threshold
 
   - alias: "HA restart — catch-up check"
-    # Use homeassistant_started (late) instead of homeassistant.start (early)
-    # — the latter fires before pyscript registers services.
+    # Fires once HA has started, on every version (an event trigger on
+    # homeassistant_started never fires before HA 2026.8: AP-105).
     id: ha_restart
-    trigger: event
-    event_type: homeassistant_started
+    trigger: homeassistant
+    event: start
 
 conditions:
   - condition: or
@@ -1238,6 +1270,16 @@ actions:
                                  | replace('{battery}', _battery | string) | replace('{device}', _device_name) }}
                           response_variable: llm_result
                           continue_on_error: true
+                        # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                        - alias: "Drop an error reply (the fixed text is used)"
+                          if:
+                            - condition: template
+                              value_template: >-
+                                {{ llm_result is not defined
+                                   or (llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+                          then:
+                            - variables:
+                                llm_result: {response: {speech: {plain: {}}}}
                         - alias: "Set message"
                           variables:
                             _message: >-
@@ -1281,7 +1323,9 @@ actions:
                                     voice: "{{ dispatch_voice | default('') }}"
                                     voice_id: "{{ dispatch_tts_voice }}"
                                     volume_level: "{{ v_tts_volume }}"
+                                    restore_volume: "{{ v_tts_volume | float(0) > 0 }}"
                                     priority: 3
+                                    max_age_minutes: !input message_max_age
                                     duck: "{{ not v_bypass_ducking }}"
                                     target_mode: explicit
                                     target: "{{ v_tts_output_player }}"
@@ -1295,7 +1339,9 @@ actions:
                                 voice: "{{ dispatch_voice | default('') }}"
                                 voice_id: "{{ dispatch_tts_voice }}"
                                 volume_level: "{{ v_tts_volume }}"
+                                restore_volume: "{{ v_tts_volume | float(0) > 0 }}"
                                 priority: 3
+                                max_age_minutes: !input message_max_age
                                 duck: "{{ not v_bypass_ducking }}"
                               response_variable: tts_result
                               continue_on_error: true
@@ -1406,6 +1452,16 @@ actions:
                                  | replace('{battery}', _battery | string) | replace('{device}', _device_name) }}
                           response_variable: llm_result
                           continue_on_error: true
+                        # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                        - alias: "Drop an error reply (the fixed text is used)"
+                          if:
+                            - condition: template
+                              value_template: >-
+                                {{ llm_result is not defined
+                                   or (llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+                          then:
+                            - variables:
+                                llm_result: {response: {speech: {plain: {}}}}
                         - alias: "Set message"
                           variables:
                             _message: >-
@@ -1449,7 +1505,9 @@ actions:
                                     voice: "{{ dispatch_voice | default('') }}"
                                     voice_id: "{{ dispatch_tts_voice }}"
                                     volume_level: "{{ v_tts_volume }}"
+                                    restore_volume: "{{ v_tts_volume | float(0) > 0 }}"
                                     priority: 2
+                                    max_age_minutes: !input message_max_age
                                     duck: "{{ not v_bypass_ducking }}"
                                     target_mode: explicit
                                     target: "{{ v_tts_output_player }}"
@@ -1463,7 +1521,9 @@ actions:
                                 voice: "{{ dispatch_voice | default('') }}"
                                 voice_id: "{{ dispatch_tts_voice }}"
                                 volume_level: "{{ v_tts_volume }}"
+                                restore_volume: "{{ v_tts_volume | float(0) > 0 }}"
                                 priority: 2
+                                max_age_minutes: !input message_max_age
                                 duck: "{{ not v_bypass_ducking }}"
                               response_variable: tts_result
                               continue_on_error: true
@@ -1574,6 +1634,16 @@ actions:
                                  | replace('{battery}', _battery | string) | replace('{device}', _device_name) }}
                           response_variable: llm_result
                           continue_on_error: true
+                        # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                        - alias: "Drop an error reply (the fixed text is used)"
+                          if:
+                            - condition: template
+                              value_template: >-
+                                {{ llm_result is not defined
+                                   or (llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+                          then:
+                            - variables:
+                                llm_result: {response: {speech: {plain: {}}}}
                         - alias: "Set message"
                           variables:
                             _message: >-
@@ -1617,7 +1687,9 @@ actions:
                                     voice: "{{ dispatch_voice | default('') }}"
                                     voice_id: "{{ dispatch_tts_voice }}"
                                     volume_level: "{{ v_tts_volume }}"
+                                    restore_volume: "{{ v_tts_volume | float(0) > 0 }}"
                                     priority: 1
+                                    max_age_minutes: !input message_max_age
                                     duck: "{{ not v_bypass_ducking }}"
                                     target_mode: explicit
                                     target: "{{ v_tts_output_player }}"
@@ -1631,7 +1703,9 @@ actions:
                                 voice: "{{ dispatch_voice | default('') }}"
                                 voice_id: "{{ dispatch_tts_voice }}"
                                 volume_level: "{{ v_tts_volume }}"
+                                restore_volume: "{{ v_tts_volume | float(0) > 0 }}"
                                 priority: 1
+                                max_age_minutes: !input message_max_age
                                 duck: "{{ not v_bypass_ducking }}"
                               response_variable: tts_result
                               continue_on_error: true
@@ -1741,6 +1815,16 @@ actions:
                            | replace('{battery}', _battery | string) | replace('{device}', _device_name) }}
                     response_variable: llm_result
                     continue_on_error: true
+                  # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                  - alias: "Drop an error reply (the fixed text is used)"
+                    if:
+                      - condition: template
+                        value_template: >-
+                          {{ llm_result is not defined
+                             or (llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+                    then:
+                      - variables:
+                          llm_result: {response: {speech: {plain: {}}}}
                   - alias: "Set message"
                     variables:
                       _message: >-
@@ -1783,7 +1867,9 @@ actions:
                               voice: "{{ dispatch_voice | default('') }}"
                               voice_id: "{{ dispatch_tts_voice }}"
                               volume_level: "{{ v_tts_volume }}"
+                              restore_volume: "{{ v_tts_volume | float(0) > 0 }}"
                               priority: 3
+                              max_age_minutes: !input message_max_age
                               duck: "{{ not v_bypass_ducking }}"
                               target_mode: explicit
                               target: "{{ v_tts_output_player }}"
@@ -1797,7 +1883,9 @@ actions:
                           voice: "{{ dispatch_voice | default('') }}"
                           voice_id: "{{ dispatch_tts_voice }}"
                           volume_level: "{{ v_tts_volume }}"
+                          restore_volume: "{{ v_tts_volume | float(0) > 0 }}"
                           priority: 3
+                          max_age_minutes: !input message_max_age
                           duck: "{{ not v_bypass_ducking }}"
                         response_variable: tts_result
                         continue_on_error: true
@@ -1917,6 +2005,16 @@ actions:
                               text: "{{ _pfx }}{{ fully_charged_prompt | replace('{device}', _device_name) }}"
                             response_variable: llm_result
                             continue_on_error: true
+                          # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                          - alias: "Drop an error reply (the fixed text is used)"
+                            if:
+                              - condition: template
+                                value_template: >-
+                                  {{ llm_result is not defined
+                                     or (llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+                            then:
+                              - variables:
+                                  llm_result: {response: {speech: {plain: {}}}}
                           - alias: "Set message"
                             variables:
                               _message: >-
@@ -1958,7 +2056,9 @@ actions:
                                       voice: "{{ dispatch_voice | default('') }}"
                                       voice_id: "{{ dispatch_tts_voice }}"
                                       volume_level: "{{ v_tts_volume }}"
+                                      restore_volume: "{{ v_tts_volume | float(0) > 0 }}"
                                       priority: 3
+                                      max_age_minutes: !input message_max_age
                                       duck: "{{ not v_bypass_ducking }}"
                                       target_mode: explicit
                                       target: "{{ v_tts_output_player }}"
@@ -1972,7 +2072,9 @@ actions:
                                   voice: "{{ dispatch_voice | default('') }}"
                                   voice_id: "{{ dispatch_tts_voice }}"
                                   volume_level: "{{ v_tts_volume }}"
+                                  restore_volume: "{{ v_tts_volume | float(0) > 0 }}"
                                   priority: 3
+                                  max_age_minutes: !input message_max_age
                                   duck: "{{ not v_bypass_ducking }}"
                                 response_variable: tts_result
                                 continue_on_error: true
@@ -2119,6 +2221,16 @@ actions:
                            | replace('{full_charge_threshold}', full_charge_threshold | string) }}
                     response_variable: llm_result
                     continue_on_error: true
+                  # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                  - alias: "Drop an error reply (the fixed text is used)"
+                    if:
+                      - condition: template
+                        value_template: >-
+                          {{ llm_result is not defined
+                             or (llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+                    then:
+                      - variables:
+                          llm_result: {response: {speech: {plain: {}}}}
                   - alias: "Set message"
                     variables:
                       _message: >-
@@ -2168,7 +2280,9 @@ actions:
                               voice: "{{ dispatch_voice | default('') }}"
                               voice_id: "{{ dispatch_tts_voice }}"
                               volume_level: "{{ v_tts_volume }}"
+                              restore_volume: "{{ v_tts_volume | float(0) > 0 }}"
                               priority: 3
+                              max_age_minutes: !input message_max_age
                               duck: "{{ not v_bypass_ducking }}"
                               target_mode: explicit
                               target: "{{ v_tts_output_player }}"
@@ -2182,7 +2296,9 @@ actions:
                           voice: "{{ dispatch_voice | default('') }}"
                           voice_id: "{{ dispatch_tts_voice }}"
                           volume_level: "{{ v_tts_volume }}"
+                          restore_volume: "{{ v_tts_volume | float(0) > 0 }}"
                           priority: 3
+                          max_age_minutes: !input message_max_age
                           duck: "{{ not v_bypass_ducking }}"
                         response_variable: tts_result
                         continue_on_error: true
@@ -2328,6 +2444,16 @@ actions:
                                    | replace('{charge_resume_threshold}', charge_resume_threshold | string) }}
                             response_variable: llm_result
                             continue_on_error: true
+                          # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                          - alias: "Drop an error reply (the fixed text is used)"
+                            if:
+                              - condition: template
+                                value_template: >-
+                                  {{ llm_result is not defined
+                                     or (llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+                            then:
+                              - variables:
+                                  llm_result: {response: {speech: {plain: {}}}}
                           - alias: "Set message"
                             variables:
                               _message: >-
@@ -2377,7 +2503,9 @@ actions:
                                       voice: "{{ dispatch_voice | default('') }}"
                                       voice_id: "{{ dispatch_tts_voice }}"
                                       volume_level: "{{ v_tts_volume }}"
+                                      restore_volume: "{{ v_tts_volume | float(0) > 0 }}"
                                       priority: 3
+                                      max_age_minutes: !input message_max_age
                                       duck: "{{ not v_bypass_ducking }}"
                                       target_mode: explicit
                                       target: "{{ v_tts_output_player }}"
@@ -2391,7 +2519,9 @@ actions:
                                   voice: "{{ dispatch_voice | default('') }}"
                                   voice_id: "{{ dispatch_tts_voice }}"
                                   volume_level: "{{ v_tts_volume }}"
+                                  restore_volume: "{{ v_tts_volume | float(0) > 0 }}"
                                   priority: 3
+                                  max_age_minutes: !input message_max_age
                                   duck: "{{ not v_bypass_ducking }}"
                                 response_variable: tts_result
                                 continue_on_error: true
@@ -2580,6 +2710,16 @@ actions:
                              | replace('{battery}', _battery | string) | replace('{device}', _device_name) }}
                       response_variable: llm_result
                       continue_on_error: true
+                    # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                    - alias: "Drop an error reply (the fixed text is used)"
+                      if:
+                        - condition: template
+                          value_template: >-
+                            {{ llm_result is not defined
+                               or (llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+                      then:
+                        - variables:
+                            llm_result: {response: {speech: {plain: {}}}}
                     - alias: "Set message"
                       variables:
                         _message: >-
@@ -2623,7 +2763,9 @@ actions:
                                 voice: "{{ dispatch_voice | default('') }}"
                                 voice_id: "{{ dispatch_tts_voice }}"
                                 volume_level: "{{ v_tts_volume }}"
+                                restore_volume: "{{ v_tts_volume | float(0) > 0 }}"
                                 priority: "{{ _tier_priority | int(3) }}"
+                                max_age_minutes: !input message_max_age
                                 duck: "{{ not v_bypass_ducking }}"
                                 target_mode: explicit
                                 target: "{{ v_tts_output_player }}"
@@ -2637,7 +2779,9 @@ actions:
                             voice: "{{ dispatch_voice | default('') }}"
                             voice_id: "{{ dispatch_tts_voice }}"
                             volume_level: "{{ v_tts_volume }}"
+                            restore_volume: "{{ v_tts_volume | float(0) > 0 }}"
                             priority: "{{ _tier_priority | int(3) }}"
+                            max_age_minutes: !input message_max_age
                             duck: "{{ not v_bypass_ducking }}"
                           response_variable: tts_result
                           continue_on_error: true

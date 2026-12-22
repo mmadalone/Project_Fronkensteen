@@ -1,6 +1,6 @@
-# AI System Recovery Alert (v2.2.0)
+# AI System Recovery Alert (v2.4.0)
 
-Fires when the self-healing recovery engine exhausts its retry budget for a health category. Sends a persistent notification, optionally pushes to a mobile device, and optionally announces via TTS using the full voice stack (dispatcher, presence routing, follow-me bypass). One instance is usually sufficient, but multiple instances can be created with different category filters or notification targets.
+Fires when self-repair gives up on a health category: the repairs didn't help, or the fault can't be repaired automatically (a broken settings file, missing helpers). Sends a persistent notification that says what is wrong and what to do, optionally pushes to a mobile device, and optionally announces via TTS using the full voice stack (dispatcher, presence routing, follow-me bypass). One instance is usually sufficient, but multiple instances can be created with different category filters or notification targets.
 
 ## How It Works
 
@@ -8,6 +8,7 @@ Fires when the self-healing recovery engine exhausts its retry budget for a heal
 ┌──────────────────────────────────────┐
 │  TRIGGER                              │
 │  event: ai_recovery_exhausted         │
+│  or:    ai_recovery_alert             │
 │  (fired by self-healing engine)       │
 └──────────────┬───────────────────────┘
                │
@@ -20,7 +21,7 @@ Fires when the self-healing recovery engine exhausts its retry budget for a heal
                ▼
 ┌──────────────────────────────────────┐
 │  1. Persistent notification           │
-│  (always — category, attempts, grade) │
+│  (always — problem, advice, attempts) │
 └──────────────┬───────────────────────┘
                │
                ▼
@@ -45,8 +46,8 @@ Fires when the self-healing recovery engine exhausts its retry budget for a heal
 
 ## Features
 
-- Event-driven trigger on `ai_recovery_exhausted` from the self-healing recovery engine
-- Persistent notification always created with category, attempt count, and health grade
+- Event-driven triggers from `system_recovery.py`: `ai_recovery_exhausted` (repairs tried, didn't help) and `ai_recovery_alert` (nothing to repair it with)
+- Persistent notification always created: what is wrong, what to do, how often self-repair tried. It disappears by itself when the category works again
 - Optional mobile push notification via configurable notify target
 - Full voice stack for TTS announcements:
   - AI dispatcher for dynamic agent selection (or direct agent fallback)
@@ -59,7 +60,7 @@ Fires when the self-healing recovery engine exhausts its retry budget for a heal
 ## Prerequisites
 
 - Home Assistant 2024.10.0+
-- Self-healing recovery engine (fires `ai_recovery_exhausted` events)
+- `system_health.py` + `system_recovery.py` (fire the two events)
 - Pyscript modules: `agent_dispatcher` (`agent_dispatch`), `tts_queue` (`tts_queue_speak`)
 - `input_boolean.ai_dispatcher_enabled` (dispatcher gate)
 - Refcount bypass scripts (claim + release)
@@ -76,13 +77,17 @@ Fires when the self-healing recovery engine exhausts its retry budget for a heal
 
 | Input | Default | Description |
 |-------|---------|-------------|
-| `notify_target` | _(empty)_ | Mobile push target (e.g., `notify.mobile_app_phone`). Empty = skip mobile push |
+| `notify_target` | _(empty)_ | Mobile push target (e.g., `notify.mobile_app_phone`). Empty = skip mobile push. Useful next to TTS: when the speech system itself is broken, the spoken alert can't play |
 | `enable_tts` | `false` | Announce recovery failure via TTS using the full voice pipeline |
 | `conversation_agent` | `Rick` | Voice Assistant pipeline used for the alert. Overridden when dispatcher is enabled |
-| `alert_prompt` | _(see below)_ | LLM instructions for announcement tone. Category, attempts, and grade are auto-appended |
+| `alert_prompt` | _(see below)_ | LLM instructions for announcement tone. Category, problem, advice, attempts, and grade are auto-appended |
+| `alert_fallback_text` | _(see below)_ | Spoken when the agent gives no usable reply. Variables: `evt_label`, `evt_problem`, `evt_advice`, `evt_category`, `evt_attempts`, `evt_grade` |
 
 Default alert prompt:
-> A system recovery attempt has failed. Announce this briefly and clearly as a system alert. Keep it to one or two sentences. State which subsystem failed and that manual attention is needed.
+> Part of the AI system is broken and self-repair couldn't fix it. Announce this briefly and clearly as a system alert. Keep it to one or two sentences. Say what is wrong in plain words, without file names or entity IDs, and that manual attention is needed.
+
+Default fallback text:
+> System alert: self-repair couldn't fix {{ evt_label }}. Please check the notification.
 
 </details>
 
@@ -115,6 +120,9 @@ Default alert prompt:
 | `tts_announce` | `false` | Use announce mode for TTS (ducks current audio, plays, resumes) |
 | `tts_output_volume` | `0.0` | Fixed volume (0.0--1.0) before announcement. 0 = disable volume control |
 | `bypass_ducking` | `false` | Skip volume ducking on other speakers during TTS |
+| `enable_quiet_hours` | `true` | Don't speak the alert between the two times below. The notification and the mobile push still go out |
+| `quiet_start` | `23:00:00` | Start of the quiet hours |
+| `quiet_end` | `07:00:00` | End of the quiet hours |
 
 </details>
 
@@ -140,16 +148,21 @@ Default alert prompt:
 ## Technical Notes
 
 - **Mode:** `queued` / `max: 5` -- multiple recovery failures can fire in quick succession
-- **Trigger:** `ai_recovery_exhausted` event with `category`, `attempts`, and `grade` in event data
-- **Category filter:** Comma-separated, trimmed. Empty string = all categories pass
+- **Triggers:** `ai_recovery_exhausted` and `ai_recovery_alert`, both with `category`, `also`, `attempts`, `grade`, `problem` and `advice` in the event data
+- **One alert per cause:** a dead module can fail `tts_queue`, `services` and `status_sensors` at once. Only the first of these gets an alert; the others are listed in `also`
+- **What self-repair leaves alone:** the speech queue when only the last message failed (it still runs, and a reload would drop messages held during a phone call), and Home Assistant Cloud (it also carries remote access, Alexa and Google, and reconnects by itself). It checks both again a few times before alerting. The integration of another voice engine is reloaded once, on the last try. If every message fails, `pyscript.recovery_run` with `category: tts_queue` restarts the queue by hand
+- **Category filter:** Comma-separated, trimmed. Empty string = all categories pass. Matches `category` and everything in `also`
 - **Presence resolution:** Iterates presence sensors in order; first `on` sensor's paired satellite is selected. If no sensor is active (or presence is down), the no-presence speaker is used when someone is home; with none available, TTS is skipped
 - **Dispatcher resolution:** When enabled and `ai_dispatcher_enabled` is ON, calls `pyscript.agent_dispatch` with intent `"system recovery alert"`. Falls back to the configured Voice Assistant when dispatcher is off or resolution fails
-- **LLM announcement:** `conversation.process` generates in-character alert text. Falls back to a static message if LLM returns empty
+- **LLM announcement:** `conversation.process` generates in-character alert text. Falls back to `alert_fallback_text` if the agent doesn't exist, returns nothing, or returns an error reply
 - **TTS metadata:** Includes `agent_name`, `message`, `topic: "system_alert"`, and `source: "system_recovery_alert"` for downstream processing
 - **All actions** use `continue_on_error: true`
 
 ## Changelog
 
+- **v2.4.0:** Also alerts for faults that can't be repaired automatically (new trigger `ai_recovery_alert`). Notification, push and announcement say what is wrong and what to do. New template variables `evt_label`, `evt_problem`, `evt_advice`. The category filter also matches categories with the same cause. The mobile push is sent with high priority, so a sleeping Android phone gets it at once, on a channel of its own ("AI self-repair") whose sound and Do Not Disturb exception you can set on the phone. The phone confirms the arrival with the event `mobile_app_notification_received`. The speaker's volume is restored after the announcement (the input promised it, but it never happened).
+- **v2.3.1:** Error replies from the agent are no longer spoken.
+- **v2.3.0:** New quiet hours for the spoken alert (section 4), **on by default** (23:00-07:00). Fixed the agent lookup and the fallback text, which kept the alert silent.
 - **v2.2.0:** New `no_presence_mode` input (section 2): `home` (default, previous behaviour), `always` or `never` (don't speak the alert). New `presence_down_threshold` input: `house` (default), `all`, or a typed number of this automation's own presence sensors. Replaces the old known limit that an instance could not refuse the house-wide speaker.
 - **v2.1.0:** New `no_presence_speaker` input (section 2) -- when presence is down or no sensor sees anyone and someone is home, the alert is spoken on this speaker, else the house-wide `input_text.ai_no_presence_speaker`. With no speaker the alert is not spoken (persistent notification and mobile push still go out).
 - **v2.0.0:** Full voice stack for TTS -- dispatcher toggle, agent selector, presence routing, follow-me bypass, speaker/volume options, LLM prompt for announcement text

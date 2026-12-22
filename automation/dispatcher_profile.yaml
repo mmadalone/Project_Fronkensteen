@@ -18,6 +18,16 @@ blueprint:
     handoff settings, expertise routing, and budget fallback. On trigger
     (HA startup or manual button press), pushes all values into the
     dispatcher's helpers and reloads the routing cache.
+
+    ### Recent changes
+
+    - **v1.2.1:** The startup step also runs on Home Assistant before 2026.8 (its trigger never fired there)
+
+    - **v1.2.0:** Budget fallback takes an assistant name or an agent ID; default fixed
+
+    - **v1.1.0:** Added excluded_pipelines input
+
+    - **v1.0.0:** Initial release
   domain: automation
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/dispatcher_profile.yaml
   author: madalone
@@ -285,16 +295,18 @@ blueprint:
         budget_fallback_agent:
           name: Budget Fallback Agent
           description: >-
-            Which local conversation agent to fall back to when LLM budget
-            is exhausted. Only local/HA Cloud agents — no per-call API costs.
-          default: "homeassistant"
+            What to use when the AI budget is exhausted. Pick the built-in
+            agent, or type the name of an assistant (pipeline) that uses it.
+            The satellites switch to that assistant too. Choose one without
+            per-call API costs.
+          default: "conversation.home_assistant"
           selector:
             select:
               options:
-                - label: "Home Assistant (built-in local NLU)"
-                  value: "homeassistant"
-                - label: "HA Cloud (Davis/Joana/Alvaro pipeline)"
+                - label: "Home Assistant (built-in, free)"
                   value: "conversation.home_assistant"
+                - label: "Home Assistant (older setting, same agent)"
+                  value: "homeassistant"
               custom_value: true
 
     # =========================================================================
@@ -493,10 +505,11 @@ variables:
   _budget_fallback: !input budget_fallback_entity
 
 triggers:
-  # Fires after all integrations finish setup. `homeassistant: event: start`
-  # fires too early — pyscript services may not be registered yet.
-  - trigger: event
-    event_type: homeassistant_started
+  # Fires once HA has started, on every version (an event trigger on
+  # homeassistant_started never fires before HA 2026.8: AP-105). The
+  # readiness wait in the actions covers pyscript.
+  - trigger: homeassistant
+    event: start
     id: startup
   - trigger: state
     entity_id: !input apply_button

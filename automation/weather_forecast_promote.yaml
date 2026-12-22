@@ -9,6 +9,8 @@ blueprint:
 
     ### Recent changes
 
+    - **v1.2:** The startup step also runs on Home Assistant before 2026.8 (its trigger never fired there)
+
     - **v1.1:** LLM Instance is used now (blank = household task instance)
 
     - **v1:** Initial version
@@ -165,10 +167,10 @@ triggers:
   - trigger: state
     entity_id: !input rebuild_button
     id: manual
-  # Use homeassistant_started (late) instead of homeassistant.start (early)
-  # — the latter fires before pyscript registers services.
-  - trigger: event
-    event_type: homeassistant_started
+  # Fires once HA has started, on every version (an event trigger on
+  # homeassistant_started never fires before HA 2026.8: AP-105).
+  - trigger: homeassistant
+    event: start
     id: ha_start
 
 conditions:

@@ -238,6 +238,7 @@ Consolidation of `proactive.yaml` (template), `proactive_llm.yaml` (LLM), and `p
 |-------|---------|-------------|
 | `enable_notify_threshold` | `false` | Gate TTS against the active user's notification threshold preference |
 | `tts_priority_input` | `3` | TTS queue priority for this instance (0=emergency to 4=ambient) |
+| `message_max_age` | `house` | "Too old after": an announcement that had to wait longer, for example during a phone call, is dropped. `house` = `input_number.ai_tts_max_age_minutes` (alerts never), `0` = never, or a number of minutes |
 
 </details>
 
@@ -248,7 +249,7 @@ Consolidation of `proactive.yaml` (template), `proactive_llm.yaml` (LLM), and `p
 |-------|---------|-------------|
 | `dispatcher_enabled` | `input_boolean.ai_dispatcher_enabled` | Dispatcher system toggle |
 | `identity_confidence_threshold` | `50` | Minimum identity confidence (pts) before speaking (0 = disable) |
-| `bedtime_active_entity` | `input_boolean.ai_bedtime_active` | Suppress proactive nudges when bedtime routine is running |
+| `bedtime_active_entity` | `sensor.ai_bedtime_active` | Suppress proactive nudges when bedtime routine is running |
 
 </details>
 
@@ -267,6 +268,7 @@ Consolidation of `proactive.yaml` (template), `proactive_llm.yaml` (LLM), and `p
 
 ## Changelog
 
+- **v1.1 (2026-12):** New input `message_max_age` ("Too old after"): what had to wait too long during a phone call is dropped.
 - **v1.0:** Initial unified release -- merges proactive.yaml, proactive_llm.yaml, and proactive_llm_sensors.yaml
 
 ## Author

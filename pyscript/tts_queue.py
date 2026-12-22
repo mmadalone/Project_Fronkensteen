@@ -12,7 +12,7 @@ import re
 import shutil
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -27,13 +27,20 @@ from shared_utils import build_result_entity_name
 # Playback:
 #   TTS  — tts.speak (voice entity + media_player target)
 #   Media — media_player.play_media (audio files)
-#   Volume — media_player.volume_set before playback if specified
+#   Volume — media_player.volume_set before playback if specified; on Sonos the
+#            announcement carries its own volume and the speaker's stays put
 #   Broadcast — iterates ALL_SPEAKERS, calls tts.speak per speaker
 #   Announce/ducking is automatic on supported speakers (Sonos, etc.)
 #
 # Preemption:
 #   Higher-priority item → media_stop on current speaker, flag breaks sleep.
 #   Preempted item is NOT re-queued (truncated, not retried).
+#
+# Phone calls:
+#   Everything but an emergency is held while somebody is on the phone and
+#   played after the call, unless it is too old by then (max_age_minutes).
+#   Held, dropped and skipped items report completed=False with a reason:
+#   never report something as spoken that nobody has heard.
 # =============================================================================
 
 # Log policy: log.info for user-visible events, startup, errors.
@@ -43,12 +50,17 @@ CACHE_DIR = Path("/config/www/tts_cache")
 HA_TTS_DIR = Path("/config/tts")
 RESULT_ENTITY = "sensor.ai_tts_queue_status"
 PLAYBACK_SETTLE_DELAY = 0.3      # hardware timing — keep as constant
+FEATURE_ANNOUNCE = 1048576       # MediaPlayerEntityFeature.MEDIA_ANNOUNCE (512 is PLAY_MEDIA)
+# A satellite that has been playing longer than this plays music, not speech.
+# Longest speech on one in 10 days of history (2026-12-20): 18 s.
+SPEECH_MAX_SECONDS = 60.0
 
 PRIORITY_EMERGENCY = 0
 PRIORITY_ALERT = 1
 PRIORITY_NORMAL = 2
 PRIORITY_LOW = 3
 PRIORITY_AMBIENT = 4
+DEFAULT_MAX_AGE_MINUTES = 15.0  # until input_number.ai_tts_max_age_minutes exists
 
 
 # ── Helper-reading utilities ─────────────────────────────────────────────────
@@ -345,7 +357,9 @@ _last_item_completed_at: float = 0.0
 _current_item: dict | None = None
 _preempted = False
 _pre_queue_playing: dict = {}  # entity_id → True if was playing before queue started
-_esphome_players: set = set()  # media_player entities on the esphome platform (startup discovery)
+# Speaker types, from the entity registry at startup (_discover_speaker_types_sync)
+_satellite_players: set = set()  # ESPHome players and their Music Assistant twins
+_sonos_players: set = set()
 result_entity_name: dict[str, str] = {}
 
 
@@ -459,31 +473,41 @@ async def _discover_speakers_from_registry(registry_file: str) -> dict:
 
 
 @pyscript_executor  # noqa: F821
-def _discover_esphome_players_sync(registry_file: str) -> list:
-    """media_player entities on the esphome platform (sync).
+def _discover_speaker_types_sync(registry_file: str) -> dict:
+    """Sort the media_player entities whose "playing" means something special (sync).
 
-    Their state tracks announcement playback (playing -> idle when the audio
-    really ends), so announce-native items on them can end on that edge
-    instead of the text-length estimate. Sonos and other announce-capable
-    players are deliberately not included: their state during an
-    announcement is not reliable.
+    satellites: players on the esphome platform, plus the Music Assistant
+        entity of the same device (its unique_id is the ESPHome entity ID).
+        Their state follows announcements too (playing -> idle when the audio
+        really ends), so "playing" can be speech or music.
+    sonos: announcements are a separate layer there and never change the
+        state, so "playing" is always music, and each announcement can have a
+        volume of its own.
     """
     import json as _json
-    found = []
+    satellites = set()
+    sonos = set()
+    ma_players = {}
     try:
         with open(registry_file, "r") as fh:
             data = _json.loads(fh.read())
-        for entry in data.get("data", {}).get("entities", []):
-            eid = entry.get("entity_id", "")
-            if (
-                eid.startswith("media_player.")
-                and entry.get("platform") == "esphome"
-                and not entry.get("disabled_by")
-            ):
-                found.append(eid)
     except Exception:
-        pass
-    return found
+        return {"satellites": [], "sonos": []}
+    for entry in data.get("data", {}).get("entities", []):
+        eid = entry.get("entity_id", "")
+        if not eid.startswith("media_player.") or entry.get("disabled_by"):
+            continue
+        platform = entry.get("platform")
+        if platform == "esphome":
+            satellites.add(eid)
+        elif platform == "sonos":
+            sonos.add(eid)
+        elif platform == "music_assistant":
+            ma_players[eid] = entry.get("unique_id")
+    for eid, unique_id in ma_players.items():
+        if unique_id in satellites:
+            satellites.add(eid)
+    return {"satellites": sorted(satellites), "sonos": sorted(sonos)}
 
 
 async def _rebuild_speaker_config() -> dict:
@@ -1036,6 +1060,43 @@ def _queue_count_by_priority_sync(priority: int) -> int:
 
 # ── Playback ──────────────────────────────────────────────────────────────────
 
+async def _dispatch_speech(
+    speaker: str, voice: str, message: str, options: dict | None,
+    volume_level: float | None,
+) -> None:
+    """Send one spoken message to one speaker.
+
+    On Sonos a volume goes with the announcement itself, so the music under it
+    and the speaker's own volume stay as they are. tts.speak can't pass one on,
+    so this makes the same play_media call that tts.speak makes internally.
+    """
+    if speaker in _sonos_players and volume_level is not None and volume_level > 0:
+        from homeassistant.components.tts import generate_media_source_id
+
+        media_id = generate_media_source_id(
+            hass, message=message, engine=voice, language=None,  # noqa: F821
+            options=options, cache=True,
+        )
+        await service.call(  # noqa: F821
+            "media_player", "play_media",
+            entity_id=speaker,
+            media_content_id=media_id,
+            media_content_type="music",
+            announce=True,
+            extra={"volume": _clip_volume(volume_level)},
+        )
+        return
+    kwargs = dict(entity_id=voice, media_player_entity_id=speaker, message=message)
+    if options:
+        kwargs["options"] = options
+    await service.call("tts", "speak", **kwargs)  # noqa: F821
+
+
+def _clip_volume(volume_level: float) -> int:
+    """Convert 0.0-1.0 to the 1-100 that Sonos announcements take."""
+    return max(1, min(100, int(round(float(volume_level) * 100))))
+
+
 async def _play_tts(
     speaker: str | list[str],
     text: str,
@@ -1063,6 +1124,8 @@ async def _play_tts(
     targets = speaker if isinstance(speaker, list) else [speaker]
     if volume_level is not None and volume_level > 0:
         for s in targets:
+            if s in _sonos_players:
+                continue  # _dispatch_speech sends the volume with the announcement
             try:
                 await service.call("media_player", "volume_set",  # noqa: F821
                                    entity_id=s, volume_level=volume_level)
@@ -1095,23 +1158,13 @@ async def _play_tts(
 
     for s in targets:
         try:
-            kwargs = dict(
-                entity_id=voice,
-                media_player_entity_id=s,
-                message=text,
-            )
-            if voice_id:
-                kwargs["options"] = {"voice": voice_id}
-            # Merge mood modulation values into options
-            if _mood_opts:
-                opts = kwargs.get("options", {})
-                opts.update(_mood_opts)
-                kwargs["options"] = opts
+            opts = {"voice": voice_id} if voice_id else {}
+            opts.update(_mood_opts)  # mood modulation values
             log.info(  # noqa: F821
                 f"tts_queue: _play_tts calling tts.speak on {s} "
                 f"voice={voice} voice_id={voice_id} text_len={len(text or '')}"
             )
-            await service.call("tts", "speak", **kwargs)  # noqa: F821
+            await _dispatch_speech(s, voice, text, opts or None, volume_level)
             log.info(f"tts_queue: _play_tts tts.speak dispatched for {s}")  # noqa: F821
         except Exception as e:
             # ── T24-1a: ElevenLabs outage fallback → HA Cloud ──
@@ -1124,10 +1177,7 @@ async def _play_tts(
                 try:
                     # Strip stage directions for HA Cloud (can't process them)
                     fallback_text = re.sub(r'\[.*?\]', '', text).strip() or text
-                    await service.call("tts", "speak",  # noqa: F821
-                                       entity_id=fallback_voice,
-                                       media_player_entity_id=s,
-                                       message=fallback_text)
+                    await _dispatch_speech(s, fallback_voice, fallback_text, None, volume_level)
                 except Exception as e2:
                     log.error(f"tts_queue: HA Cloud fallback also failed for {s}: {e2}")  # noqa: F821
             else:
@@ -1141,8 +1191,11 @@ async def _play_media(
 ) -> None:
     """Play a media file via media_player.play_media."""
     targets = speaker if isinstance(speaker, list) else [speaker]
+    own_volume = announce and volume_level is not None and volume_level > 0
     if volume_level is not None and volume_level > 0:
         for s in targets:
+            if own_volume and s in _sonos_players:
+                continue  # sent with the announcement below
             try:
                 await service.call("media_player", "volume_set",  # noqa: F821
                                    entity_id=s, volume_level=volume_level)
@@ -1157,6 +1210,8 @@ async def _play_media(
             }
             if announce:
                 kwargs["announce"] = True
+                if own_volume and s in _sonos_players:
+                    kwargs["extra"] = {"volume": _clip_volume(volume_level)}
             await service.call("media_player", "play_media", **kwargs)  # noqa: F821
         except Exception as e:
             log.error(f"tts_queue: play_media failed for {s}: {e}")  # noqa: F821
@@ -1177,60 +1232,112 @@ def _is_speaker_playing(entity_id: str) -> bool:
         return False
 
 
+def _playing_for(entity_id: str) -> float:
+    """Return how many seconds the player has been in its current state (0 if unknown)."""
+    try:
+        changed = state.get(f"{entity_id}.last_changed")  # noqa: F821
+        return (datetime.now(timezone.utc) - changed).total_seconds()
+    except Exception:
+        return 0.0
+
+
+def _speech_is_playing(speaker: str, mixes_in: bool) -> bool:
+    """Is somebody talking on this speaker, as opposed to music playing?
+
+    mixes_in: the new item will be an announcement on top of what plays. When
+    it won't, it would replace the music, so anything playing counts.
+    """
+    if not _is_speaker_playing(speaker):
+        return False
+    if not mixes_in:
+        return True
+    if speaker not in _satellite_players:
+        return False
+    return _playing_for(speaker) < SPEECH_MAX_SECONDS
+
+
 def _get_playback_timeout() -> float:
     """Return playback timeout from helper (default 30s)."""
     return _get_max_timeout()
 
 
-async def _wait_for_playback_done(speaker) -> None:
-    """Wait for speaker(s) to finish playing. Three-phase poll pattern."""
-    global _preempted
+def _any_playing(targets) -> bool:
+    for t in targets:
+        if _is_speaker_playing(t):
+            return True
+    return False
+
+
+async def _wait_for_playback_done(speaker, est_secs: float, gen_buf: float) -> None:
+    """Wait until speech the queue started has ended, then the post buffer.
+
+    For items without announce mode. Two phases: the speaker must START playing
+    (up to the generation buffer + 5 s: ElevenLabs takes about 1 s for its first
+    audio), then STOP (debounced). It used to look for 'playing' for only 0.3 s
+    after dispatch and then took the item for finished.
+
+    A speaker that never reports 'playing' while it speaks (Echo: not once in
+    3 days of history, 2026-12-20) gets the text-length estimate instead,
+    which runs long, never short. Bounded by the estimate + the playback
+    timeout, so a speaker that stays 'playing' can't wedge the queue.
+    """
+    loop = asyncio.get_event_loop()
+    t0 = loop.time()
     targets = speaker if isinstance(speaker, list) else [speaker]
-
-    # Phase 1: Settle — wait for speaker to enter 'playing' state
-    settle_deadline = asyncio.get_event_loop().time() + PLAYBACK_SETTLE_DELAY
-    while asyncio.get_event_loop().time() < settle_deadline:
+    # Phase 1: playback must start
+    start_deadline = t0 + min(est_secs, gen_buf + 5.0)
+    started = False
+    while loop.time() < start_deadline:
         if _preempted:
             return
-        for t in targets:
-            if _is_speaker_playing(t):
-                break
-        else:
-            await asyncio.sleep(0.05)
-            continue
-        break  # at least one speaker is playing
-    else:
-        # Speaker never entered 'playing' — post-buffer and return
-        if not _preempted:
-            await asyncio.sleep(_get_post_buffer())
-        return
-
-    # Phase 2: Poll — wait for speaker(s) to leave 'playing' state
-    timeout = _get_playback_timeout()
-    poll_deadline = asyncio.get_event_loop().time() + timeout
-    timed_out = True
-    while asyncio.get_event_loop().time() < poll_deadline:
-        if _preempted:
-            return
-        any_playing = False
-        for t in targets:
-            if _is_speaker_playing(t):
-                any_playing = True
-                break
-        if not any_playing:
-            timed_out = False
+        if _any_playing(targets):
+            started = True
             break
+        await asyncio.sleep(0.1)
+    if not started:
+        log.info(  # noqa: F821
+            f"tts_queue: no playback seen on {speaker} — estimate "
+            f"{est_secs:.1f}s instead"
+        )
+        while loop.time() < t0 + est_secs:
+            if _preempted:
+                return
+            await asyncio.sleep(0.25)
+        return
+    # Phase 2: wait for it to stop
+    hard_deadline = t0 + est_secs + _get_playback_timeout()
+    timed_out = True
+    while loop.time() < hard_deadline:
+        if _preempted:
+            return
+        if not _any_playing(targets):
+            # Debounce: a brief blip back to 'playing' keeps waiting
+            await asyncio.sleep(PLAYBACK_SETTLE_DELAY)
+            if not _any_playing(targets):
+                timed_out = False
+                break
+            continue
         await asyncio.sleep(_get_poll_interval())
-
     if timed_out:
         log.warning(  # noqa: F821
-            f"tts_queue: playback timeout ({timeout}s) waiting for "
-            f"{targets[0] if len(targets) == 1 else targets}"
+            f"tts_queue: playback timeout ({est_secs + _get_playback_timeout():.0f}s) "
+            f"waiting for {speaker}"
         )
-
-    # Phase 3: Post-buffer — hardware audio lag after entity goes idle
+    # Post-buffer: hardware audio lag after entity goes idle
     if not _preempted:
         await asyncio.sleep(_get_post_buffer())
+
+
+async def _end_duck_session(session_id: str) -> None:
+    """End a duck_manager session now. The caller has already waited for the audio."""
+    try:
+        await hass.services.async_call(  # noqa: F821
+            "pyscript", "duck_manager_restore",
+            {"session_id": session_id, "wait_for_playback": False},
+            blocking=True, return_response=True,
+        )
+    except Exception as exc:
+        log.warning(f"tts_queue: duck_manager_restore failed: {exc}")  # noqa: F821
 
 
 def _increment_counter(entity_id: str) -> None:
@@ -1282,20 +1389,21 @@ async def _maybe_preempt(new_priority: int) -> bool:
 async def _wait_announce_edge(speaker, est_secs: float, gen_buf: float):
     """End an announce-native item on the speaker's playing -> idle edge.
 
-    Only for ESPHome players (_esphome_players). Measured 2026-12-05 on the
-    workshop ESP: the playing -> idle edge matched the real end of the audio
+    Only for _satellite_players: ESPHome players and their Music Assistant
+    twins, which mirror the same edges. Measured 2026-12-05 on the workshop
+    ESP: the playing -> idle edge matched the real end of the audio
     every time, while the text-length estimate overshot by 4-8s (est/actual
     16.2/9.6, 18.8/10.7, 17.1/13.2) and held the handoff mic ~7s too long.
 
     Returns (done, seconds_spent). done=False means the caller falls back to
-    the estimate: not an ESPHome player, or the start of playback was never
+    the estimate: not a satellite player, or the start of playback was never
     seen (clip too short to catch, dispatch failed). The caller must not call
     this when the speaker was already playing before the item (music
     underneath never leaves 'playing').
     """
     loop = asyncio.get_event_loop()
     t0 = loop.time()
-    if not isinstance(speaker, str) or speaker not in _esphome_players:
+    if not isinstance(speaker, str) or speaker not in _satellite_players:
         return False, 0.0
     # Phase 1: playback must START after dispatch (TTS generation + lead-in)
     start_deadline = t0 + min(est_secs, gen_buf + 5.0)
@@ -1324,6 +1432,41 @@ async def _wait_announce_edge(speaker, est_secs: float, gen_buf: float):
     return True, loop.time() - t0
 
 
+def _is_holding(priority) -> bool:
+    """True while messages of this priority wait for a phone call to end."""
+    try:
+        return (
+            priority > PRIORITY_EMERGENCY
+            and state.get("sensor.ai_phone_call_active") == "on"  # noqa: F821
+            and state.get("input_boolean.ai_phone_call_defer_tts") == "on"  # noqa: F821
+        )
+    except NameError:
+        return False
+
+
+def _parse_max_age(value):
+    """Minutes given by the caller. None = house-wide ("", "house" or not a number)."""
+    try:
+        minutes = float(value)
+    except (TypeError, ValueError):
+        return None
+    return minutes if minutes >= 0 else None
+
+
+def _too_old(item) -> bool:
+    """Is it too late to say this? Only a message that had to wait gets here old."""
+    minutes = item.get("max_age_minutes")
+    if minutes is None:
+        # House-wide. Alerts always get said, unless the caller limits them.
+        if item.get("priority", PRIORITY_LOW) <= PRIORITY_ALERT:
+            return False
+        try:
+            minutes = float(state.get("input_number.ai_tts_max_age_minutes"))  # noqa: F821
+        except (NameError, TypeError, ValueError):
+            minutes = DEFAULT_MAX_AGE_MINUTES
+    return minutes > 0 and time.time() - item.get("added_at", time.time()) > minutes * 60
+
+
 async def _process_queue() -> None:
     global _processing, _current_item, _preempted, _pre_queue_playing, _last_item_completed_at
     _set_result("processing", op="queue_drain")
@@ -1336,27 +1479,20 @@ async def _process_queue() -> None:
                 _current_item = item
                 _preempted = False
 
-            # Track pre-queue playing state for announce-native speakers
-            # so we can resume music after queue drains if preemption
-            # interrupted the announce context (media_stop kills both
-            # the TTS and the underlying stream on Sonos).
-            if item.get("announce_native"):
-                speaker = item.get("resolved_speaker")
-                if speaker and speaker not in _pre_queue_playing:
-                    if _is_speaker_playing(speaker):
-                        _pre_queue_playing[speaker] = True
-
             # Snapshot speaker state before playback — used by the
             # was-playing fallback in the completion detection below.
+            # _play_item() takes it again after its conflict wait.
             _pre_speaker = item.get("resolved_speaker")
             if _pre_speaker and isinstance(_pre_speaker, str):
                 item["_was_playing_before"] = _is_speaker_playing(_pre_speaker)
 
             try:
-                await _play_item(item)
+                # A reason comes back when nothing was played: held, too old,
+                # speaker busy. Then there is no audio to wait for.
+                not_played = await _play_item(item)
                 with _queue_lock:
                     was_preempted = _preempted
-                if not was_preempted and not item.get("test_mode"):
+                if not not_played and not was_preempted and not item.get("test_mode"):
                     speaker = item.get("resolved_speaker")
                     if speaker:
                         # Announce-capable speakers (Sonos/ESP) don't change
@@ -1408,13 +1544,20 @@ async def _process_queue() -> None:
                             # we now hold until the audio really ends. Bounded, so
                             # a speaker that never leaves 'playing' (music resuming
                             # underneath) cannot wedge the queue.
+                            #
+                            # Only while it can be speech. With music underneath
+                            # this held every announcement the full 30s, at the
+                            # announcement's volume (2026-12-20).
                             _tail_deadline = (
                                 asyncio.get_event_loop().time()
                                 + _get_playback_timeout()
                             )
                             _tail_waited = 0.0
-                            while asyncio.get_event_loop().time() < _tail_deadline:
-                                if _preempted or not _is_speaker_playing(speaker):
+                            while (
+                                not item.get("_was_playing_before")
+                                and asyncio.get_event_loop().time() < _tail_deadline
+                            ):
+                                if _preempted or not _speech_is_playing(speaker, True):
                                     break
                                 await asyncio.sleep(0.25)
                                 _tail_waited += 0.25
@@ -1438,14 +1581,23 @@ async def _process_queue() -> None:
                                 )
                                 await asyncio.sleep(est_secs)
                             else:
-                                await _wait_for_playback_done(speaker)
+                                text_len = len(item.get("text") or "")
+                                gen_buf = _get_generation_buffer()
+                                await _wait_for_playback_done(
+                                    speaker, max(2.0, text_len / 11.0) + gen_buf, gen_buf
+                                )
                     else:
                         await asyncio.sleep(_get_playback_buffer())
 
                 # ── Fire completion event for downstream coordination ──
                 # Re-read preemption flag (may have changed during wait)
-                _last_item_completed_at = time.monotonic()
-                if not item.get("test_mode"):
+                if not_played:
+                    # A held item fires again, with completed=True, when it
+                    # really plays after the call.
+                    _fire_not_queued(item.get("metadata"), item.get("priority", 3), not_played)
+                else:
+                    _last_item_completed_at = time.monotonic()
+                if not not_played and not item.get("test_mode"):
                     with _queue_lock:
                         _final_preempted = _preempted
                     _meta = dict(item.get("metadata") or {})
@@ -1474,6 +1626,10 @@ async def _process_queue() -> None:
                 # branch the speaker would keep the TTS volume permanently.
                 # Preemption is fine too — the audio was cut short, so restoring
                 # immediately is the correct behaviour.
+                # Other players first: lowered until the speech above has ended.
+                _duck_session = item.pop("_pending_duck_session", None)
+                if _duck_session:
+                    await _end_duck_session(_duck_session)
                 _pending_restore = item.pop("_pending_volume_restore", None)
                 if _pending_restore:
                     _settle = _pending_restore[2] if len(_pending_restore) > 2 else 0
@@ -1525,15 +1681,22 @@ async def _restore_speaker_volume(speaker_single, original_volume) -> None:
         if state.get("input_boolean.ai_duck_guard_enabled") == "on":  # noqa: F821
             await hass.services.async_call(  # noqa: F821
                 "pyscript", "duck_manager_update_snapshot",
-                {"entity_id": speaker_single, "volume_level": original_volume},
+                # Read from the speaker before speaking: during a conversation
+                # that's the raised volume, not the one to go back to.
+                {"entity_id": speaker_single, "volume_level": original_volume,
+                 "detected": True},
                 blocking=True, return_response=True,
             )
     except Exception:
         pass
 
 
-async def _play_item(item: dict) -> None:
-    """Play a single queue item via tts.speak or media_player.play_media."""
+async def _play_item(item: dict):
+    """Play a single queue item via tts.speak or media_player.play_media.
+
+    Returns None when it was dispatched, or the reason why nothing was played:
+    "too_old", "held", "speaker_busy" or "nothing_to_say".
+    """
     text = item.get("text")
     voice = item.get("voice")
     # Strip LLM stage directions like [thoughtful pause], [sigh], [pause]
@@ -1556,19 +1719,31 @@ async def _play_item(item: dict) -> None:
     test_mode = item.get("test_mode", False)
     cache_hint = item.get("cache", "none")
 
+    # ── Too late to say it? ("coffee is ready", 16 minutes after the call began) ──
+    if _too_old(item):
+        log.info(  # noqa: F821
+            f"tts_queue: dropped, too old after {(time.time() - item['added_at']) / 60:.0f} min "
+            f"(priority={item['priority']}, speaker={speaker})"
+        )
+        return "too_old"
+
     # ── I-30: Defer during phone calls (P0 emergency always plays) ──
-    if (
-        item.get("priority", 3) > PRIORITY_EMERGENCY
-        and state.get("sensor.ai_phone_call_active") == "on"  # noqa: F821
-        and state.get("input_boolean.ai_phone_call_defer_tts") == "on"  # noqa: F821
-    ):
+    if _is_holding(item.get("priority", 3)):
         with _queue_lock:
             _deferred_queue.append(item)
         log.debug(  # noqa: F821
             f"tts_queue: deferred during phone call "
             f"(priority={item['priority']}, deferred={len(_deferred_queue)})"
         )
-        return
+        return "held"
+
+    # Will this be an announcement on top of what plays? tts.speak always
+    # announces; a file or a cached clip only does when the caller asks for it.
+    mixes_in = bool(
+        item.get("can_announce")
+        and not media_file
+        and (announce or cache_hint == "none")
+    )
 
     # ── I-38: Conflict mode check (skip/wait/override) ──
     if speaker and not isinstance(speaker, list):
@@ -1576,8 +1751,8 @@ async def _play_item(item: dict) -> None:
             conflict_mode = state.get("input_select.ai_tts_conflict_mode") or "override"  # noqa: F821
             if conflict_mode == "skip" and state.get(speaker) == "playing":  # noqa: F821
                 log.debug(f"tts_queue: skipped — {speaker} already playing (conflict=skip)")  # noqa: F821
-                return
-            elif conflict_mode == "wait" and state.get(speaker) == "playing":  # noqa: F821
+                return "speaker_busy"
+            elif conflict_mode == "wait" and _speech_is_playing(speaker, mixes_in):
                 # Actually wait, rather than pausing 1.5s and dispatching anyway.
                 # The old flat sleep made "wait" behave identically to
                 # "override" for anything longer than 1.5s — which is
@@ -1587,11 +1762,14 @@ async def _play_item(item: dict) -> None:
                 # rest, so a user who deliberately chose "wait" got "override"
                 # with no indication. Bounded by the same helper the playback
                 # loop uses, so a stuck speaker cannot wedge the queue.
+                #
+                # Only for speech: music doesn't end, so waiting for it held
+                # every announcement the full 30s for nothing (2026-12-20).
                 _conflict_deadline = (
                     asyncio.get_event_loop().time() + _get_playback_timeout()
                 )
                 while asyncio.get_event_loop().time() < _conflict_deadline:
-                    if _preempted or not _is_speaker_playing(speaker):
+                    if _preempted or not _speech_is_playing(speaker, mixes_in):
                         break
                     await asyncio.sleep(0.25)
                 else:
@@ -1603,6 +1781,23 @@ async def _play_item(item: dict) -> None:
                 log.debug(f"tts_queue: proceeding — {speaker} free (conflict=wait)")  # noqa: F821
         except Exception:
             pass
+
+    # ── What plays underneath? Read after the conflict wait and before ducking ──
+    # Read earlier, the end of somebody's reply counted as "was playing": the
+    # item then ended on the estimate instead of the playback edge, and the
+    # satellite got a media_play for music that never was (both handoffs on
+    # 2026-12-11 and 12-12).
+    if speaker and isinstance(speaker, str):
+        item["_was_playing_before"] = _is_speaker_playing(speaker)
+        # Remember music on announce-native speakers, to resume it after the
+        # queue drains if preemption stopped it (media_stop kills both the TTS
+        # and the stream underneath on Sonos).
+        if (
+            item.get("announce_native")
+            and item["_was_playing_before"]
+            and not _speech_is_playing(speaker, True)
+        ):
+            _pre_queue_playing[speaker] = True
 
     # ── I-46: ElevenLabs credit gate + budget fallback + test session TTS swap ──
     if voice and _is_elevenlabs_voice(voice):
@@ -1665,8 +1860,13 @@ async def _play_item(item: dict) -> None:
     restore_vol = item.get("restore_volume", False)
     restore_delay_sec = item.get("volume_restore_delay", 8)
     speaker_single = speaker if isinstance(speaker, str) else (speaker[0] if speaker else None)
+    # A Sonos announcement carries its own volume: nothing to save or put back.
+    # A file or a cached clip that isn't announced still sets the speaker's.
+    own_volume = speaker_single in _sonos_players and not media_file and (
+        announce or (cache_hint == "none" and not item.get("chime_path"))
+    )
 
-    if restore_vol and volume_level and float(volume_level) > 0 and speaker_single:
+    if restore_vol and volume_level and float(volume_level) > 0 and speaker_single and not own_volume:
         try:
             original_volume = float(state.get(speaker_single + ".volume_level") or 0)  # noqa: F821
             if original_volume <= 0:
@@ -1678,6 +1878,7 @@ async def _play_item(item: dict) -> None:
     # Skip ducking entirely for announce-native speakers — they handle
     # ducking locally via announce mode, no need to duck other rooms.
     session_id = None
+    dispatched = False  # audio started: then _process_queue() ends the duck session
     if item.get("duck", True) and not item.get("announce_native"):
         try:
             speaker_detail = speaker if isinstance(speaker, str) else speaker[0]
@@ -1697,6 +1898,7 @@ async def _play_item(item: dict) -> None:
         if chime:
             await _play_media(speaker=speaker, media_path=chime,
                               volume_level=volume_level, announce=announce)
+            dispatched = True
             chime_dur = item.get("chime_duration_ms", 0)
             if chime_dur > 0:
                 post_buf = _get_post_buffer()
@@ -1710,6 +1912,7 @@ async def _play_item(item: dict) -> None:
         if media_file:
             await _play_media(speaker=speaker, media_path=media_file,
                               volume_level=volume_level)
+            dispatched = True
             return
 
         if text and voice:
@@ -1725,11 +1928,13 @@ async def _play_item(item: dict) -> None:
                         volume_level=volume_level,
                         announce=announce,
                     )
+                    dispatched = True
                     return
 
             # ── Cache MISS / uncacheable path ──
             await _play_tts(speaker=speaker, text=text, voice=voice,
                             volume_level=volume_level, voice_id=voice_id)
+            dispatched = True
 
             # Opportunistic cache save (non-blocking, fail-silent)
             if cache_hint != "none":
@@ -1743,26 +1948,25 @@ async def _play_item(item: dict) -> None:
             return
 
         log.warning("tts_queue: _play_item called with no text/voice and no media_file")  # noqa: F821
+        return "nothing_to_say"
     finally:
-        # ── Restore background media via duck_manager ──
+        # ── Background media: lowered until the speech has ended ──
+        # This function only STARTS the audio. Ending the session here left
+        # duck_manager to guess the end: it looked 0.1 s before the speaker
+        # reported 'playing', took the speech for finished, and turned
+        # everything back up 5.3 s later, in the middle of longer answers
+        # (2026-12-20, Kodi back 2.5 s before the end). Once audio was
+        # started, _process_queue() ends the session after its own wait for
+        # the end of the speech. Nothing started: end it now.
         if session_id:
-            with _queue_lock:
-                was_preempted = _preempted
-            try:
-                await hass.services.async_call(  # noqa: F821
-                    "pyscript", "duck_manager_restore",
-                    {"session_id": session_id,
-                     "wait_for_playback": not was_preempted},
-                    blocking=True, return_response=True,
-                )
-            except Exception as exc:
-                log.warning(  # noqa: F821
-                    f"tts_queue: duck_manager_restore failed: {exc}"
-                )
+            if dispatched:
+                item["_pending_duck_session"] = session_id
+            else:
+                await _end_duck_session(session_id)
 
         # ── Restore original TTS speaker volume ──
-        # With a duck session, duck_manager_restore above already waited for
-        # playback, so restoring now is correct.
+        # With a duck session, after the other players, without a settle
+        # buffer, as it always was.
         #
         # WITHOUT one (announce-native), this used to `await
         # asyncio.sleep(restore_delay_sec)` — a flat 8s — and restore here. But
@@ -1782,8 +1986,10 @@ async def _play_item(item: dict) -> None:
         # now lower it. It is carried through rather than dropped so the input
         # does not become a setting that silently does nothing.
         if original_volume is not None:
-            if session_id:
+            if session_id and not dispatched:
                 await _restore_speaker_volume(speaker_single, original_volume)
+            elif session_id:
+                item["_pending_volume_restore"] = (speaker_single, original_volume, 0)
             else:
                 item["_pending_volume_restore"] = (
                     speaker_single, original_volume, restore_delay_sec
@@ -1809,8 +2015,6 @@ async def _on_queue_item_added(**kwargs):
         _set_result("idle", op="queue_idle", queue_length=0)
 
 
-# ── I-30: Deferred Queue Flush ────────────────────────────────────────────────
-
 # ── Test Mode ────────────────────────────────────────────────────────────────
 
 def _is_test_mode() -> bool:
@@ -1821,6 +2025,8 @@ def _is_test_mode() -> bool:
     except NameError:
         return False
 
+
+# ── I-30: Deferred Queue Flush ────────────────────────────────────────────────
 
 @event_trigger("tts_queue_flush_deferred")  # noqa: F821
 async def _on_flush_deferred(**kwargs):
@@ -1835,7 +2041,7 @@ async def tts_queue_flush_deferred():
     name: TTS Queue Flush Deferred
     description: >-
       Move items deferred during phone calls back to the main queue
-      and trigger processing.
+      and trigger processing. Items that are too old by now are dropped.
     """
     if _is_test_mode():
         log.info("tts_queue [TEST]: would flush deferred queue")  # noqa: F821
@@ -1900,7 +2106,10 @@ def _fire_not_queued(metadata, priority, reason):
     tag instead of guessing a delay long enough for speech. But several paths
     below return BEFORE anything is enqueued -- test mode, the
     `ai_tts_queue_active` kill switch, validation failures, a full ambient
-    queue, an unexpected exception. On those paths the normal completion event
+    queue, an unexpected exception. Since 2026-12-20 _process_queue() also uses
+    it for items that were held during a phone call (reason "held"), were too
+    old ("too_old"), met a busy speaker ("speaker_busy") or had nothing left to
+    say ("nothing_to_say"). On those paths the normal completion event
     at the end of playback never fires, so a caller waiting on its tag would
     block for its entire timeout: a bedtime routine sitting for 90s with the
     lamp still on, where its old fixed delay would have moved on in 5s.
@@ -1951,6 +2160,7 @@ async def tts_queue_speak(
     agent: str = "",
     metadata=None,
     fallback_speaker: str = "",
+    max_age_minutes=None,
 ):
     """
     yaml
@@ -2088,8 +2298,22 @@ async def tts_queue_speak(
         selector:
           entity:
             domain: media_player
+      max_age_minutes:
+        name: Too old after (minutes)
+        description: >-
+          Don't say it any more when it had to wait longer than this, for
+          example during a phone call. 0 = never too old. Empty or "house" =
+          the house-wide setting (input_number.ai_tts_max_age_minutes);
+          alerts (priority 0 and 1) are then never too old.
+        required: false
+        selector:
+          number:
+            min: 0
+            max: 1440
+            mode: box
     """
-    # Returns: {status, op, queue_length?, priority?, speaker?, preempted?, test_mode?, cache_hit?, cache_key?, error?, reason?}  # noqa: E501
+    # Returns: {status, op, queue_length?, priority?, speaker?, held?, preempted?, test_mode?, cache_hit?, cache_key?, error?, reason?}  # noqa: E501
+    # held=True: queued, but somebody is on the phone, so it isn't spoken now.
     # Every early return below must release waiters via _fire_not_queued(), or a
     # caller waiting on its metadata tag blocks for its full timeout instead of
     # its old fixed delay. See that function for why this is fixed here rather
@@ -2135,30 +2359,29 @@ async def tts_queue_speak(
         # Detect announce-native speakers (Sonos/ESP) — these handle their
         # own ducking via announce mode, so playback detection uses a
         # time estimate instead of state polling.
-        announce_native = False
-        if announce and isinstance(resolved_speaker, str):
+        can_announce = False
+        if isinstance(resolved_speaker, str):
             try:
                 # Use dot-notation for reliable attribute read —
                 # state.getattr() may return 0 for supported_features
                 # on some integrations (Sonos).
-                feat = state.get(resolved_speaker + ".supported_features") or 0  # noqa: F821
-                feat = int(feat)
-                # Bit 9 (512) = SUPPORT_ANNOUNCE in HA media_player
-                announce_native = bool(feat & 512)
-                log.warning(  # noqa: F821
-                    f"tts_queue: announce_native={announce_native} "
+                feat = int(state.get(resolved_speaker + ".supported_features") or 0)  # noqa: F821
+                can_announce = bool(feat & FEATURE_ANNOUNCE)
+                log.info(  # noqa: F821
+                    f"tts_queue: can_announce={can_announce} announce={announce} "
                     f"for {resolved_speaker} (features={feat})"
                 )
             except Exception as exc:
                 log.warning(  # noqa: F821
-                    f"tts_queue: announce_native detection failed "
+                    f"tts_queue: announce detection failed "
                     f"for {resolved_speaker}: {exc}"
                 )
-        elif announce and not isinstance(resolved_speaker, str):
-            log.warning(  # noqa: F821
-                f"tts_queue: announce_native skipped — "
+        elif announce:
+            log.info(  # noqa: F821
+                f"tts_queue: announce-native skipped — "
                 f"resolved_speaker is list: {resolved_speaker}"
             )
+        announce_native = bool(announce and can_announce)
 
         _parsed_meta = metadata if isinstance(metadata, dict) else {}
 
@@ -2167,13 +2390,14 @@ async def tts_queue_speak(
             "priority": priority, "cache": cache,
             "target_mode": target_mode, "resolved_speaker": resolved_speaker,
             "volume_level": volume_level, "announce": announce,
-            "duck": duck, "announce_native": announce_native,
+            "duck": duck, "announce_native": announce_native, "can_announce": can_announce,
             "chime_path": chime_path or None,
             "chime_duration_ms": int(chime_duration_ms) if chime_duration_ms else 0,
             "media_file": media_file or None,
             "voice_id": voice_id or None, "agent": agent or "",
             "restore_volume": restore_volume, "volume_restore_delay": volume_restore_delay,
             "test_mode": test_mode, "added_at": time.time(),
+            "max_age_minutes": _parse_max_age(max_age_minutes),
             "metadata": _parsed_meta,
         }
 
@@ -2187,7 +2411,7 @@ async def tts_queue_speak(
             "status": "queued", "op": "tts_queue_speak",
             "queue_length": queue_len, "priority": priority,
             "speaker": speaker_display, "preempted": preempted,
-            "test_mode": test_mode,
+            "test_mode": test_mode, "held": _is_holding(priority),
         }
         if cache != "none" and text and voice:
             key = await _cache_key(text, voice)
@@ -2641,7 +2865,8 @@ async def _on_tts_test_mode_changed(**kwargs):
 async def tts_queue_startup():
     _ensure_result_entity_name(force=True)
     # Load TTS entity remap (deferred from module level to avoid blocking event loop)
-    global _TTS_ENTITY_REMAP, _PROFILE_TO_AGENT, _VOICE_UUID_TO_PROFILE, _esphome_players
+    global _TTS_ENTITY_REMAP, _PROFILE_TO_AGENT, _VOICE_UUID_TO_PROFILE
+    global _satellite_players, _sonos_players
     try:
         _TTS_ENTITY_REMAP, _PROFILE_TO_AGENT, _VOICE_UUID_TO_PROFILE = await _build_tts_remap()
         if _TTS_ENTITY_REMAP:
@@ -2662,15 +2887,18 @@ async def tts_queue_startup():
     # announcement) so sensor.ai_tts_speaker_map exists at boot.
     await _ensure_speaker_cache()
 
-    # ESPHome players: announce-native items end on their playback edge
+    # Speaker types: where "playing" can be speech, and where it is always music
     try:
-        _esphome_players = set(_discover_esphome_players_sync(ENTITY_REGISTRY_FILE))
+        speaker_types = _discover_speaker_types_sync(ENTITY_REGISTRY_FILE)
+        _satellite_players = set(speaker_types["satellites"])
+        _sonos_players = set(speaker_types["sonos"])
         log.info(  # noqa: F821
-            f"tts_queue: {len(_esphome_players)} ESPHome player(s) end announcements "
-            f"on the playback edge: {sorted(_esphome_players)}"
+            f"tts_queue: satellite players (end on the playback edge): "
+            f"{sorted(_satellite_players)}; Sonos (own announcement volume): "
+            f"{sorted(_sonos_players)}"
         )
     except Exception as e:
-        log.warning(f"tts_queue: ESPHome player discovery failed ({e}) — estimate only")  # noqa: F821
+        log.warning(f"tts_queue: speaker type discovery failed ({e}) — estimate only")  # noqa: F821
 
     # I-33: Restore budget counters from L2 (with retry backoff)
     await _budget_restore_from_l2()

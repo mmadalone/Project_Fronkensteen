@@ -192,7 +192,8 @@ async def _generate_llm_line(prompt: str, mode: str, agent_entity: str,
                     (result or {}).get("response", {})
                     .get("speech", {}).get("plain", {}).get("speech", "")
                 )
-                if speech:
+                # An error reply carries its message as speech: use the fallback (AP-94).
+                if speech and (result or {}).get("response", {}).get("response_type") != "error":
                     return speech.strip()
         except Exception as e:
             log.warning(f"voice_handoff: pipeline_agent failed: {e}")  # noqa: F821
@@ -215,7 +216,8 @@ async def _generate_llm_line(prompt: str, mode: str, agent_entity: str,
                 (result or {}).get("response", {})
                 .get("speech", {}).get("plain", {}).get("speech", "")
             )
-            if speech:
+            # An error reply carries its message as speech: use the fallback (AP-94).
+            if speech and (result or {}).get("response", {}).get("response_type") != "error":
                 return speech.strip()
         except Exception as e:
             log.warning(f"voice_handoff: conversation.process failed: {e}")  # noqa: F821
@@ -644,7 +646,7 @@ async def voice_handoff(
         try:
             state.set(  # noqa: F821
                 "sensor.ai_continuous_conversation_active", "on",
-                new_attributes={"icon": "mdi:microphone-message", "friendly_name": "AI Continuous Conversation Active"},
+                new_attributes={"satellite": satellite, "icon": "mdi:microphone-message", "friendly_name": "AI Continuous Conversation Active"},
             )
         except Exception as exc:
             log.warning("voice_handoff: continuous_conversation toggle failed: %s", exc)  # noqa: F821

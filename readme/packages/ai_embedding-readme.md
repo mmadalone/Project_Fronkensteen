@@ -23,7 +23,7 @@ Configuration package for the semantic search subsystem (I-2) and memory lifecyc
 | `input_number.ai_semantic_search_results` | input_number | Default result count |
 | `input_number.ai_semantic_similarity_threshold` | input_number | Minimum cosine similarity |
 | `input_number.ai_semantic_blend_weight` | input_number | FTS5/semantic blend (0=FTS5 only, 100=semantic only) |
-| `input_boolean.ai_embedding_reindex_needed` | input_boolean | Flag for full reindex |
+| `sensor.ai_embedding_reindex_needed` | sensor | Flag for full reindex |
 | `input_number.ai_memory_record_limit` | input_number | Lifecycle monitoring: record count threshold (I-42) |
 | `input_number.ai_memory_db_max_mb` | input_number | Lifecycle monitoring: DB size threshold (I-42) |
 | `input_boolean.ai_memory_auto_archive` | input_boolean | Auto-archive master toggle (I-42 Phase 2) |

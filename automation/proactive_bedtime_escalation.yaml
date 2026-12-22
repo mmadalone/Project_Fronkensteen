@@ -1,5 +1,5 @@
 blueprint:
-  name: "Proactive Bedtime Escalation (v1.7.1) — Presence-based nags with inline bedtime routine"
+  name: "Proactive Bedtime Escalation (v1.7.2) — Presence-based nags with inline bedtime routine"
   author: madalone
   description: '![Proactive Bedtime Escalation](https://raw.githubusercontent.com/mmadalone/Project_Fronkensteen/main/images/header/proactive_bedtime_escalation-header.jpeg)
 
@@ -32,6 +32,8 @@ blueprint:
     - Independent weekend overrides for proactive and bedtime layers
 
     ### Recent changes
+
+    - **v1.7.2:** Fix TTS steps that stopped the run (missing response_variable)
 
     - **v1.7.1:** PVR channel sensor defaults to blank (was a household ID)
 
@@ -3018,6 +3020,7 @@ actions:
 
                           - alias: "TTS — test mode autonomous bedtime"
                             action: pyscript.tts_queue_speak
+                            response_variable: _tts_result
                             data:
                               text: >-
                                 Test mode. Autonomous bedtime triggered
@@ -3040,6 +3043,7 @@ actions:
 
                       - alias: "TTS — autonomous bedtime announcement"
                         action: pyscript.tts_queue_speak
+                        response_variable: _tts_result
                         data:
                           text: >-
                             {% if auto_bedtime_response is defined
@@ -3330,6 +3334,7 @@ actions:
                         default:
                           - alias: "Fallback: one-shot TTS bedtime question"
                             action: pyscript.tts_queue_speak
+                            response_variable: _tts_result
                             data:
                               voice: "{{ dispatch_proactive_voice }}"
                               voice_id: "{{ dispatch_proactive_tts_voice }}"
@@ -3504,6 +3509,7 @@ actions:
 
                           - alias: "Deliver settling TTS"
                             action: pyscript.tts_queue_speak
+                            response_variable: _tts_result
                             data:
                               voice: "{{ dispatch_bedtime_voice }}"
                               voice_id: "{{ dispatch_bedtime_tts_voice }}"
@@ -3577,6 +3583,7 @@ actions:
 
               - alias: "Deliver bedtime announcement TTS"
                 action: pyscript.tts_queue_speak
+                response_variable: _tts_result
                 data:
                   voice: "{{ dispatch_bedtime_voice }}"
                   voice_id: "{{ dispatch_bedtime_tts_voice }}"
@@ -4089,6 +4096,7 @@ actions:
                 sequence:
                   - alias: "Speak settling-in message via TTS"
                     action: pyscript.tts_queue_speak
+                    response_variable: _tts_result
                     data:
                       voice: "{{ dispatch_bedtime_voice }}"
                       voice_id: "{{ dispatch_bedtime_tts_voice }}"
@@ -4169,6 +4177,7 @@ actions:
         sequence:
           - alias: "Speak goodnight message via TTS"
             action: pyscript.tts_queue_speak
+            response_variable: _tts_result
             data:
               voice: "{{ dispatch_bedtime_voice }}"
               voice_id: "{{ dispatch_bedtime_tts_voice }}"

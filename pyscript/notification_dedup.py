@@ -584,6 +584,7 @@ async def dedup_announce(
     volume_restore_delay: int = 8,
     duck: bool = True,
     metadata=None,
+    max_age_minutes=None,
 ):
     """
     yaml
@@ -709,6 +710,17 @@ async def dedup_announce(
         required: false
         selector:
           object:
+      max_age_minutes:
+        name: Too old after (minutes)
+        description: >-
+          Passed through to tts_queue_speak: don't say it any more when it had
+          to wait longer than this. 0 = never too old, empty = house-wide.
+        required: false
+        selector:
+          number:
+            min: 0
+            max: 1440
+            mode: box
     """
     if _is_test_mode():
         log.info("notification_dedup [TEST]: would dedup-announce topic=%s source=%s", topic, source)  # noqa: F821
@@ -751,6 +763,8 @@ async def dedup_announce(
                 tts_kwargs["chime_path"] = chime_path
             if metadata and isinstance(metadata, dict):
                 tts_kwargs["metadata"] = metadata
+            if max_age_minutes is not None:
+                tts_kwargs["max_age_minutes"] = max_age_minutes
             tts_call = pyscript.tts_queue_speak(**tts_kwargs)  # noqa: F821
             tts_resp = await tts_call
             tts_ok = tts_resp is not None and tts_resp.get("status") == "queued"
@@ -839,6 +853,8 @@ async def dedup_announce(
             tts_kwargs["chime_path"] = chime_path
         if metadata and isinstance(metadata, dict):
             tts_kwargs["metadata"] = metadata
+        if max_age_minutes is not None:
+            tts_kwargs["max_age_minutes"] = max_age_minutes
         tts_call = pyscript.tts_queue_speak(**tts_kwargs)  # noqa: F821
         tts_resp = await tts_call
         tts_ok = tts_resp is not None and tts_resp.get("status") == "queued"

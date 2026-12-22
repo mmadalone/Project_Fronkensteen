@@ -20,6 +20,12 @@ blueprint:
     Triggered when ai_voice_session_pending is set. Waits for pipeline TTS
     to finish, plays media (music compositions), then opens mic for feedback
     via continuous conversation loop.
+
+
+    ### Recent changes
+
+    - **v1.1:** Clear the waiting request, so the session isn't cut short
+    - **v1:** Earlier changes are in the git history
   author: madalone
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/voice_session_mic.yaml
   domain: automation
@@ -185,10 +191,9 @@ actions:
       satellite: "{{ states(_last_satellite) }}"
 
   - alias: "Clear pending flag"
-    action: input_text.set_value
-    target:
-      entity_id: !input session_pending_entity
+    action: pyscript.set_sensor_value
     data:
+      entity_id: !input session_pending_entity
       value: ""
 
   # ── 2. Build extra system prompt + feedback question ────────────

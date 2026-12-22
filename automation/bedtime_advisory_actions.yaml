@@ -18,6 +18,12 @@ blueprint:
     - Set thermostat to sleep mode
     - Speak a gentle TTS reminder
 
+    ### Recent changes
+
+    - **v1.1:** Error replies from the agent are no longer spoken
+
+    - **v1:** Earlier changes are in the git history
+
   domain: automation
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/bedtime_advisory_actions.yaml
   homeassistant:
@@ -309,6 +315,16 @@ actions:
                 {% endif %}
                 {% endif %}
             response_variable: llm_response
+          # An error reply carries its message as speech. It isn't text to relay (AP-94).
+          - alias: "Drop an error reply (the fixed text is used)"
+            if:
+              - condition: template
+                value_template: >-
+                  {{ llm_response is not defined
+                     or (llm_response or {}).get('response', {}).get('response_type', '') == 'error' }}
+            then:
+              - variables:
+                  llm_response: {response: {speech: {plain: {}}}}
           - alias: "Speak LLM-generated bedtime advisory message"
             action: pyscript.tts_queue_speak
             response_variable: _tts_result

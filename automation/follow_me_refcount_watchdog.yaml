@@ -1,5 +1,5 @@
 # =============================================================================
-# Follow-Me Refcount Watchdog (v2.0.0)
+# Follow-Me Refcount Watchdog (v2.0.1)
 # =============================================================================
 # Safety net for stranded follow-me bypass refcount. When parallel automation
 # instances die mid-flight (automation reload, HA restart, mode: restart kill),
@@ -10,7 +10,7 @@
 # =============================================================================
 
 blueprint:
-  name: "Follow-Me Refcount Watchdog (v2.0.0)"
+  name: "Follow-Me Refcount Watchdog (v2.0.1)"
   author: madalone
   description: >
     # Follow-Me Refcount Watchdog
@@ -34,6 +34,8 @@ blueprint:
 
 
     ### Recent changes
+
+    - **v2.0.1:** The startup step also runs on Home Assistant before 2026.8 (its trigger never fired there)
 
     - **v2.0.0:** Replaced JSON owner list with HA `counter` helper.
       Stale detection uses `last_changed` age on the counter entity
@@ -197,10 +199,10 @@ triggers:
     minutes: !input poll_interval_minutes
     id: poll
 
-  # Use homeassistant_started (late) instead of homeassistant.start (early)
-  # — entities used by the cleanup logic are guaranteed available.
-  - trigger: event
-    event_type: homeassistant_started
+  # Fires once HA has started, on every version (an event trigger on
+  # homeassistant_started never fires before HA 2026.8: AP-105).
+  - trigger: homeassistant
+    event: start
     id: startup
 
   - trigger: event

@@ -46,6 +46,7 @@ _SANITIZE_PATTERNS = None
 
 # ── TTS completion tracking (event-driven playback wait) ─────────────────
 _tts_completion = {}  # {speaker_entity: count}
+_tts_not_played = {}  # {"reason": why the queue didn't play this turn}
 
 
 @event_trigger("tts_queue_item_completed")  # noqa: F821
@@ -54,6 +55,8 @@ async def _on_tts_completed(**kwargs):
     spk = kwargs.get("speaker", "")
     if spk:
         _tts_completion[spk] = _tts_completion.get(spk, 0) + 1
+    elif kwargs.get("source") == "theatrical" and not kwargs.get("completed"):
+        _tts_not_played["reason"] = str(kwargs.get("reason") or "unknown")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -263,6 +266,9 @@ def _extract_speech(result):
         return ""
     response = result.get("response", {})
     if isinstance(response, dict):
+        # An error reply carries its message as speech. It isn't a line to say (AP-94).
+        if response.get("response_type") == "error":
+            return ""
         speech = response.get("speech", {})
         if isinstance(speech, dict):
             plain = speech.get("plain", {})
@@ -385,6 +391,8 @@ async def _wait_for_tts_completion(speaker, timeout=90, buffer=1, pre_count=None
     while time.monotonic() < deadline:
         if _tts_completion.get(speaker, 0) > pre_count:
             break
+        if _tts_not_played:
+            return  # nothing is playing, so there is nothing to wait for
         await asyncio.sleep(0.5)
     else:
         log.warning(
@@ -827,6 +835,7 @@ async def theatrical_mode_start(
 
             # Snapshot completion counter before dispatch (race guard)
             _pre_tts_count = _tts_completion.get(cur.get("speaker", ""), 0)
+            _tts_not_played.clear()
 
             # ── TTS delivery — H4 (capture response) ──────────────────
             if use_tts_queue and cur.get("speaker"):
@@ -842,6 +851,7 @@ async def theatrical_mode_start(
                         announce=True,
                         duck=False,
                         metadata={"source": "theatrical", "turn": turn + 1},
+                        max_age_minutes=2,
                         return_response=True,
                     )
                 except Exception as e:
@@ -872,6 +882,13 @@ async def theatrical_mode_start(
                     cur.get("speaker", ""), buffer=tts_playback_buffer,
                     text_len=len(tts_text or ""),
                 )
+
+            # Somebody is on the phone: the queue holds this line. Going on
+            # would play the whole debate, turn after turn, after the call.
+            if _tts_not_played.get("reason") == "held":
+                log.info("theatrical: stopped, speech is held during a phone call")
+                exchange_status = "phone_call"
+                break
 
             # Inter-turn pause
             if inter_turn_pause > 0:

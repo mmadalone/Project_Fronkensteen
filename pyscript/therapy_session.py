@@ -537,7 +537,9 @@ def _generate_report_sync(
     return {"filepath": str(filepath), "url": rel_path, "filename": filename}
 
 
-@service(supports_response="only")  # noqa: F821
+# "optional", not "only": blueprints call it without asking for the reply, and "only"
+# stops their whole run, even with continue_on_error (AP-61, AP-92).
+@service(supports_response="optional")  # noqa: F821
 async def therapy_session_report(
     user: str = "",
     session_number: int = 0,

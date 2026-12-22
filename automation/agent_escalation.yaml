@@ -1,5 +1,5 @@
 # =============================================================================
-# Agent Escalation Blueprint — Probability Gate (v2)
+# Agent Escalation Blueprint — Probability Gate (v2.1)
 # =============================================================================
 # When an LLM agent threatens escalation, it fires the escalate_action
 # tool → ai_escalation_request event.  This blueprint catches the event
@@ -39,6 +39,13 @@ blueprint:
     persona_switch, play_media, light_flash, volume_boost, send_notification,
     prompt_barrage, run_script.  Per-satellite instance with independent
     probability and cooldown.
+
+    ### Recent changes
+
+    - **v2.1:** Error replies from the agent are no longer spoken; the
+      speaker's volume is put back after a volume boost
+
+    - **v2:** Earlier changes are in the git history
   domain: automation
   author: madalone
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/agent_escalation.yaml
@@ -944,6 +951,7 @@ actions:
           target_mode: explicit
           target: "{{ speaker_entity }}"
           volume_level: "{{ boost_volume | float(0.9) }}"
+          restore_volume: "{{ boost_volume | float(0.9) > 0 }}"
           duck: "{{ not bypass_ducking }}"
 
   # 7e. Send notification — mobile push
@@ -1026,6 +1034,16 @@ actions:
         data:
           agent_id: "{{ barrage_engine }}"
           text: "{{ v_escalation_prefix }} {{ barrage_prompt }}"
+      # An error reply carries its message as speech. It isn't text to relay (AP-94).
+      - alias: "Drop an error reply (the fixed text is used)"
+        if:
+          - condition: template
+            value_template: >-
+              {{ barrage_response is not defined
+                 or (barrage_response or {}).get('response', {}).get('response_type', '') == 'error' }}
+        then:
+          - variables:
+              barrage_response: {response: {speech: {plain: {}}}}
 
       # 7f-5. Extract speech from response
       - alias: "7f-5 · Extract speech from barrage response"

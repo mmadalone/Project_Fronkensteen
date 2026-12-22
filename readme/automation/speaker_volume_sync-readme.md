@@ -15,6 +15,7 @@ Keeps the volume of paired speakers in sync -- bidirectionally. Change the volum
                ▼
 ┌─────────────────────────────────────┐
 │  Gates:                             │
+│  ├─ Not our own change coming back? │
 │  ├─ Valid target(s) found?          │
 │  ├─ Source device available?        │
 │  ├─ Ducking gate (I-22 override)    │
@@ -24,24 +25,26 @@ Keeps the volume of paired speakers in sync -- bidirectionally. Change the volum
 │  └─ Device playing? (optional)     │
 └──────────────┬──────────────────────┘
                │
-        ┌──────┴──────┐
-        ▼             ▼
-┌──────────────┐ ┌──────────────────┐
-│  Mute sync   │ │  Volume sync     │
-│  to targets  │ │  ├─ Tolerance    │
-└──────────────┘ │  ├─ Cooldown     │
-                 │  ├─ Re-read vol  │
-                 │  ├─ Sync mute    │
-                 │  ├─ Sync volume  │
-                 │  └─ Duck snap    │
-                 └──────────────────┘
+               ▼
+┌─────────────────────────────────────┐
+│  1. Turned up by hand while muted?  │
+│     → end the mute                  │
+│  2. Sync the mute where it differs  │
+│  3. Muted → stop here               │
+│  4. Follow this speaker:            │
+│     ├─ Cooldown, re-read volume     │
+│     ├─ Sync volume where it differs │
+│     └─ Again until it's quiet (6 s) │
+└─────────────────────────────────────┘
 ```
 
 ## Features
 
 - Bidirectional volume sync between two lists of media players
 - Paired mode (1:1 matching by list order) or Group mode (all devices sync together)
-- Mute state synchronization
+- Mute state synchronization. Volume 0 is never turned into a mute
+- Turning a muted speaker up by hand ends the mute, also on the linked speakers (optional)
+- Recognises its own changes, so it never pulls back the speaker you are turning
 - Configurable sync direction (both ways, A to B only, B to A only)
 - Volume tolerance threshold to prevent unnecessary updates
 - Cooldown delay to absorb rapid volume changes
@@ -55,7 +58,7 @@ Keeps the volume of paired speakers in sync -- bidirectionally. Change the volum
 
 ## Prerequisites
 
-- Home Assistant 2024.10.0+
+- Home Assistant 2025.7.0+
 - Media player entities (Alexa, Music Assistant, Sonos, ESP, etc.)
 - An `input_boolean` entity for the ducking flag
 - (Optional) ESPHome Voice PE satellites with physical mute switches
@@ -89,6 +92,7 @@ Keeps the volume of paired speakers in sync -- bidirectionally. Change the volum
 | Sync direction | `both` | Both ways, A->B only, or B->A only. |
 | Volume tolerance | `3` % | Minimum volume difference before sync fires. |
 | Sync cooldown | `1` s | Minimum time between syncs; absorbs rapid changes. |
+| Turning the volume up ends a mute | `true` | When a muted speaker is turned up by hand (dial, app, voice), the mute ends on it and on the linked ones. Automations and announcements never end a mute. |
 | Only sync when playing | `false` | If enabled, sync only fires when at least one device is playing. |
 
 </details>
@@ -105,15 +109,19 @@ Keeps the volume of paired speakers in sync -- bidirectionally. Change the volum
 
 ## Technical Notes
 
-- **Mode:** `queued` (max 4, silent on overflow)
+- **Mode:** `restart`: the last change wins. The gates are conditions, so a run that would stop anyway never cancels one that is following a speaker
+- **Own changes:** while a run follows a speaker, reports from the others whose context has a parent (caused by an automation) are ignored. HA keeps that context on an entity for 5 s after a service call, which is why the run keeps following for 6 s
+- **Muted speakers don't pass their volume on.** An Echo can't really be muted: `alexa_media` sets its volume to 0 and puts the old one back, so setting its volume would make it audible
+- If two linked speakers are turned by hand (on the devices themselves) within about 6 s, the second change isn't passed on
 - After the cooldown delay, the source volume is re-read to capture the final level after rapid changes
 - Boot protection and mute switch checks only apply to zero-volume events -- non-zero volume always syncs
-- Duck guard snapshot is updated for each target after volume sync when ducking is active
+- When ducking starts during the cooldown, the dialled volume goes to the duck manager's snapshot instead of the lowered speakers
 - Works with any `media_player` entity -- Alexa, Sonos, ESP, Music Assistant, etc.
 
 ## Changelog
 
-No versioned changelog in blueprint description. Current state includes bidirectional volume/mute sync, paired and group modes, ducking integration with I-22 manual override, ESP boot protection, and duck guard snapshot updates.
+- **v1.1 (2026-12):** Turning a speaker down to 0 no longer mutes the others. That mute travelled back to the speaker itself and stayed when the volume went up again. Turning a muted speaker up by hand ends the mute. The sync no longer takes its own changes for yours. Volume changes during ducking are reported with `detected: true`, so the raised volume of a Voice PE is no longer kept as if you had chosen it.
+- **v1.0:** Earlier state: bidirectional volume/mute sync, paired and group modes, ducking integration with I-22 manual override, ESP boot protection, and duck guard snapshot updates.
 
 ## Author
 

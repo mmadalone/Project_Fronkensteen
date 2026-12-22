@@ -113,7 +113,7 @@ Options per era: None (skip), Rotate, Rick, Quark, Kramer, Deadpool, Doctor Port
 | `expertise_routing` | `suggest` | Out-of-domain behavior: off, suggest, or auto |
 | `strip_stage_directions` | `true` | Remove `[bracketed]` stage directions from TTS output |
 | `excluded_pipelines` | *(empty)* | Comma-separated pipeline names to exclude from dispatcher discovery |
-| `budget_fallback_agent` | `homeassistant` | Local agent for budget exhaustion fallback |
+| `budget_fallback_agent` | `conversation.home_assistant` | What answers when the AI budget is exhausted: the built-in agent, or the name of an assistant that uses it. The satellites switch to that assistant too (Budget Fallback blueprint) |
 
 </details>
 
@@ -160,6 +160,8 @@ Options per era: None (skip), Rotate, Rick, Quark, Kramer, Deadpool, Doctor Port
 
 ## Changelog
 
+- **v1.2.1:** The startup step also runs on Home Assistant before 2026.8, where its trigger never fired.
+- **v1.2.0:** `budget_fallback_agent` takes an assistant name or an agent ID. The old value `homeassistant` still works; as a real agent ID it doesn't exist, so calls with it failed.
 - **v1.1.0:** Added `excluded_pipelines` input -- comma-separated pipeline names excluded from dispatcher discovery. Pushed to `input_text.ai_dispatcher_excluded_pipelines` on apply.
 - **v1.0.0:** Initial release -- centralized dispatcher configuration via blueprint inputs.
 

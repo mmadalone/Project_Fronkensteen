@@ -1,5 +1,5 @@
 # =============================================================================
-# Email Follow-Me (v1.6.0)
+# Email Follow-Me (v1.7.0)
 # =============================================================================
 # When a new email arrives via IMAP, determines the user's room via FP2
 # presence sensors, routes to the nearest voice satellite, and has the
@@ -12,7 +12,7 @@
 # =============================================================================
 
 blueprint:
-  name: "Email Follow-Me (v1.6.0)"
+  name: "Email Follow-Me (v1.6.2)"
   author: madalone
   description: >
     ![Image](https://raw.githubusercontent.com/mmadalone/Project_Fronkensteen/main/images/header/email-follow-me-header.jpeg)
@@ -30,6 +30,10 @@ blueprint:
     and attachment detection with "check your inbox" fallback.
 
     ### Recent changes
+    - **v1.7.0:** New setting "Too old after": announcements held during a
+      phone call are dropped when they are too old
+    - **v1.6.2:** Error replies from the agent are no longer spoken
+    - **v1.6.1:** Fix chime announcements that stopped the run (missing response_variable)
     - **v1.6.0:** Per-instance overrides for the no-presence speaker —
       `no_presence_mode` (only when someone is home / also when nobody
       is home / never) and `presence_down_threshold` (the house-wide
@@ -1021,6 +1025,32 @@ blueprint:
               min: 0
               max: 4
               step: 1
+        message_max_age:
+          name: Too old after (minutes)
+          description: >-
+            An announcement that has to wait, for example while somebody is on
+            the phone, is dropped when it is older than this. "Use the
+            house-wide setting" follows the AI TTS Too Old After helper;
+            alerts (priority 0 and 1) are then never too old. Pick a value or
+            type a number of minutes.
+          default: house
+          selector:
+            select:
+              custom_value: true
+              options:
+                - label: "Use the house-wide setting"
+                  value: house
+                - label: "5 minutes"
+                  value: "5"
+                - label: "15 minutes"
+                  value: "15"
+                - label: "30 minutes"
+                  value: "30"
+                - label: "60 minutes"
+                  value: "60"
+                - label: "Never too old"
+                  value: "0"
+
         brief_fallback_text:
           name: "Brief announcement fallback text"
           description: >
@@ -1877,6 +1907,16 @@ actions:
             {{ sensor_context }}
             --- END ENVIRONMENT CONTEXT ---
             {% endif %}
+      # An error reply carries its message as speech. It isn't text to relay (AP-94).
+      - alias: "Drop an error reply (the fixed text is used)"
+        if:
+          - condition: template
+            value_template: >-
+              {{ llm_result is not defined
+                 or (llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+        then:
+          - variables:
+              llm_result: {response: {speech: {plain: {}}}}
 
       - alias: "7a · Extract LLM response with defensive fallback"
         variables:
@@ -2141,6 +2181,7 @@ actions:
                              and v_chime_path | default('') | length > 0 }}
                     sequence:
                       - action: pyscript.tts_queue_speak
+                        response_variable: _tts_result
                         continue_on_error: true
                         data:
                           text: "{{ _safe_announcement }}"
@@ -2153,6 +2194,7 @@ actions:
                           volume_level: "{{ tts_output_vol | float(0) }}"
                           announce: "{{ tts_announce | bool(false) }}"
                           priority: "{{ _email_priority | int(3) }}"
+                          max_age_minutes: !input message_max_age
                           duck: "{{ not bypass_ducking }}"
                 default:
                   # ── Non-stinger path — tts_queue_speak without chime ──
@@ -2169,6 +2211,7 @@ actions:
                       volume_level: "{{ tts_output_vol | float(0) }}"
                       announce: "{{ tts_announce | bool(false) }}"
                       priority: "{{ _email_priority | int(3) }}"
+                      max_age_minutes: !input message_max_age
                       duck: "{{ not bypass_ducking }}"
 
       # --- No satellite: mobile push fallback ---
@@ -2732,6 +2775,16 @@ actions:
                       body: {{ truncated_body | replace('<', '‹')
                           | replace('>', '›') }}
                       --- END ORIGINAL EMAIL DATA ---
+                # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                - alias: "Drop an error reply (the fixed text is used)"
+                  if:
+                    - condition: template
+                      value_template: >-
+                        {{ _r_llm_result is not defined
+                           or (_r_llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+                  then:
+                    - variables:
+                        _r_llm_result: {response: {speech: {plain: {}}}}
 
                 - alias: "R8a · Extract reminder response with fallback"
                   variables:
@@ -2787,6 +2840,7 @@ actions:
                         volume_level: "{{ tts_output_vol | float(0) }}"
                         announce: "{{ tts_announce | bool(false) }}"
                         priority: "{{ _email_priority | int(3) }}"
+                        max_age_minutes: !input message_max_age
                         duck: "{{ not bypass_ducking }}"
 
                 - alias: "No satellite — mobile push reminder"

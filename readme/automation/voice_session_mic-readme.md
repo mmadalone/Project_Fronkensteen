@@ -64,7 +64,7 @@ Triggered when `ai_voice_session_pending` is set with a JSON payload. Waits for 
 
 ## Features
 
-- JSON-driven session requests via `input_text.ai_voice_session_pending`
+- JSON-driven session requests via `sensor.ai_voice_session_pending`
 - Automatic music feedback flow: builds ESP with composition context, sets feedback question, includes promote/delete/revise instructions
 - Continuous conversation loop with configurable timeout and no-speech limit
 - Single mic open mode for one-shot feedback
@@ -77,9 +77,9 @@ Triggered when `ai_voice_session_pending` is set with a JSON payload. Waits for 
 
 - Home Assistant 2024.10.0+
 - Pyscript modules: `voice_session` (`voice_session_wait_audio`, `voice_session_continuous`, `voice_session_open_mic`)
-- `input_text.ai_voice_session_pending` (trigger flag, JSON payload)
+- `sensor.ai_voice_session_pending` (trigger flag, JSON payload)
 - `input_text.ai_last_satellite` (satellite routing)
-- `input_boolean.ai_ducking_flag` (ducking state)
+- `sensor.ai_ducking_flag` (ducking state)
 - `input_boolean.ai_duck_guard_enabled` (duck guard)
 
 ## Installation
@@ -105,9 +105,9 @@ Triggered when `ai_voice_session_pending` is set with a JSON payload. Waits for 
 
 | Input | Default | Description |
 |-------|---------|-------------|
-| `ducking_flag` | `input_boolean.ai_ducking_flag` | Ducking flag entity |
+| `ducking_flag` | `sensor.ai_ducking_flag` | Ducking flag entity |
 | `duck_guard_enabled` | `input_boolean.ai_duck_guard_enabled` | Duck guard enabled entity |
-| `session_pending_entity` | `input_text.ai_voice_session_pending` | The input_text that triggers a voice session when set |
+| `session_pending_entity` | `sensor.ai_voice_session_pending` | The sensor that triggers a voice session when set |
 | `last_satellite_entity` | `input_text.ai_last_satellite` | Helper that stores the last-active satellite entity_id |
 
 </details>
@@ -130,7 +130,7 @@ The trigger entity expects a JSON string with these fields:
 ## Technical Notes
 
 - **Mode:** `queued` / `max: 3` -- supports multiple queued session requests
-- **Trigger:** State change on `input_text.ai_voice_session_pending` to non-empty value (minimum 2 characters)
+- **Trigger:** State change on `sensor.ai_voice_session_pending` to non-empty value (minimum 2 characters)
 - **Music feedback ESP:** Auto-generated with composition context, including instructions for `compose_music` (revise), `music_library` with `action: "promote"` (keep), or `action: "delete"` (discard)
 - **Media URL construction:** Converts `/config/www/` paths to `/local/` URLs using the HA base URL derived from the silence media input
 - **Satellite routing:** Reads `input_text.ai_last_satellite` at trigger time -- no per-satellite instances needed

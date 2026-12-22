@@ -383,6 +383,8 @@
       Do NOT call during bedtime variant.
       IMPORTANT: After calling, respond with a brief in-character
       intro like "Alright, let's get the crew's take on this."
+      If the result says NOT STARTED, don't give an intro: tell the
+      user that the debate can't start right now, and why.
     parameters:
       type: object
       properties:
@@ -399,14 +401,28 @@
   function:
     type: script
     sequence:
-      - condition: state
-        entity_id: input_boolean.ai_theatrical_mode_active
-        state: "off"
-      - event: ai_theatrical_request
-        event_data:
-          topic: "{{ topic }}"
-          participants: "{{ participants | default('') }}"
-          source: "user_request"
+      - variables:
+          obstacle: >-
+            {% if is_state('sensor.ai_theatrical_mode_active', 'on') %}a debate is already running
+            {% elif is_state('sensor.ai_phone_call_active', 'on') and is_state('input_boolean.ai_phone_call_defer_tts', 'on') %}somebody is on the phone, so speech is held back
+            {% elif is_state('input_boolean.ai_theatrical_mode_enabled', 'off') %}debates are switched off{% endif %}
+      - if:
+          - condition: template
+            value_template: "{{ obstacle | trim == '' }}"
+        then:
+          - event: ai_theatrical_request
+            event_data:
+              topic: "{{ topic }}"
+              participants: "{{ participants | default('') }}"
+              source: "user_request"
+      - wait_template: "{{ obstacle | trim != '' or is_state('sensor.ai_theatrical_mode_active', 'on') }}"
+        timeout: "00:00:05"
+        continue_on_timeout: true
+      - variables:
+          _function_result: >-
+            {% if obstacle | trim != '' %}NOT STARTED: {{ obstacle | trim }}.
+            {% elif wait.completed %}STARTED. The debate follows by itself after your intro.
+            {% else %}NOT STARTED: the debate automation is switched off, still cooling down, or the AI budget is too low.{% endif %}
 
 - spec:
     name: end_conversation

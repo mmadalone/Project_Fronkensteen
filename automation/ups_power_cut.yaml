@@ -1,0 +1,783 @@
+blueprint:
+  name: "UPS Power Cut (v1.1.0)"
+  author: madalone
+  description: >-
+    # UPS Power Cut
+
+    Shuts a device down cleanly during a power cut and starts it again when
+    the power returns. It watches a UPS through its NUT status sensor; that
+    UPS does not have to be the device's own, as long as both share the same
+    mains.
+
+    1. **On battery:** pauses the automations you pick (e.g. a Device Rescue
+    that would fight the shutdown) and notifies you.
+
+    2. **Still on battery after a few minutes, or the UPS reports low
+    battery:** runs your shutdown script (e.g. an infrared or SSH shutdown)
+    and checks with the plug's power reading that the device really went
+    off. A device that was already off stays off.
+
+    3. **Mains back for a few minutes:** if this automation shut it down,
+    runs your power-on script (e.g. one made from the Device Power On
+    blueprint), waits for the device to come online, notifies you, and
+    turns the paused automations back on.
+
+    4. **Power cut again while it is starting:** treated as a new power cut.
+    The power-on script is stopped, and after the delay the device is shut
+    down again, or, if it hasn't started yet, started when mains returns.
+
+    ### What you need
+
+    - A UPS status sensor from the NUT integration (e.g.
+      `sensor.myups_status_data`, showing codes like `OL` or `OB DISCHRG`).
+
+    - The device's power reading, e.g. from its smart plug.
+
+    - An **input_select helper with the options `none`, `on_battery`,
+      `shut_down` and `starting`** (first option `none`). It remembers where
+      the power cut is, across Home Assistant restarts. One helper per
+      device. Without `starting` the automation still works, but a power cut
+      while the device is starting isn't handled (and the log says so).
+
+    - A shutdown script, and a power-on script if the device needs one.
+
+    ### Good to know
+
+    - After a Home Assistant restart during a power cut, the shutdown delay
+      starts again from the restart: how long the cut has lasted isn't known.
+
+    - The paused automations are turned back on at the end, even one you had
+      turned off yourself before the power cut.
+
+    - It cannot see the battery of the device's own UPS. If that one would run
+      out before the shutdown delay, shorten the delay.
+
+    ### Recent changes
+
+    - **v1.1.0:** A power cut while the device is being started is handled as
+      a new power cut. After a Home Assistant restart during a power cut the
+      device is still shut down (before, nothing happened until low battery),
+      also when the restart came in the middle of the shutdown. Low battery
+      counts only while on battery. A power-on script that is still running is
+      stopped when a power cut begins or a shutdown is due. New helper option
+      `starting`. "Was already off" default text no longer says it stays off.
+
+    - **v1.0.1:** A trigger that doesn't apply at that moment (the UPS
+      reporting low battery while the shutdown is already under way, or a
+      short on-battery flicker) no longer cancels a shutdown in progress.
+
+    - **v1.0.0:** Initial release.
+
+  domain: automation
+  source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/ups_power_cut.yaml
+  homeassistant:
+    min_version: "2024.10.0"
+
+  input:
+    # ===========================================================================
+    # ① UPS
+    # ===========================================================================
+    ups:
+      name: "① UPS"
+      icon: mdi:power-plug-battery
+      collapsed: false
+      description: >-
+        Which UPS tells about the power cut, and how long to wait.
+      input:
+        ups_status:
+          name: "UPS status sensor"
+          description: >-
+            NUT status codes, e.g. sensor.myups_status_data ("OL", "OB DISCHRG", "OB LB").
+          selector:
+            entity:
+              domain: sensor
+
+        shutdown_delay:
+          name: "Shut down after"
+          description: "Time on battery before the device is shut down."
+          default: 3
+          selector:
+            number:
+              min: 0
+              max: 120
+              step: 1
+              unit_of_measurement: "min"
+
+        low_battery_now:
+          name: "Shut down at once on low battery"
+          description: "When the UPS reports low battery (LB), don't wait for the delay."
+          default: true
+          selector:
+            boolean:
+
+        restored_delay:
+          name: "Mains back for"
+          description: "How long mains must be back before the device is started again."
+          default: 2
+          selector:
+            number:
+              min: 0
+              max: 60
+              step: 1
+              unit_of_measurement: "min"
+
+    # ===========================================================================
+    # ② DEVICE
+    # ===========================================================================
+    device:
+      name: "② Device"
+      icon: mdi:server
+      collapsed: false
+      input:
+        device_name:
+          name: "Device name"
+          description: "Used in messages, e.g. file server."
+          default: "device"
+          selector:
+            text:
+
+        power_sensor:
+          name: "Power sensor"
+          description: "The device's power reading in W, e.g. from its smart plug."
+          selector:
+            entity:
+              domain: sensor
+
+        off_power:
+          name: "Off below"
+          description: "Below this the device counts as switched off."
+          default: 4
+          selector:
+            number:
+              min: 0.5
+              max: 500
+              step: 0.5
+              unit_of_measurement: "W"
+
+        online_sensors:
+          name: "Sensors that show it is online"
+          description: >-
+            It counts as back online when ANY of these has a value, e.g. an
+            uptime sensor. Empty = as soon as it draws power again.
+          default: []
+          selector:
+            entity:
+              multiple: true
+
+        state_helper:
+          name: "Progress helper"
+          description: >-
+            An input_select with the options none, on_battery, shut_down and
+            starting (first option none). Used only by this automation.
+          selector:
+            entity:
+              domain: input_select
+
+    # ===========================================================================
+    # ③ SHUTDOWN
+    # ===========================================================================
+    shutdown:
+      name: "③ Shutdown"
+      icon: mdi:power
+      collapsed: true
+      input:
+        shutdown_script:
+          name: "Shutdown script"
+          description: "Shuts the device down cleanly, e.g. by infrared or SSH."
+          selector:
+            entity:
+              domain: script
+
+        shutdown_wait:
+          name: "Wait for it to switch off"
+          description: "After each try, how long to wait for the power to drop."
+          default: 180
+          selector:
+            number:
+              min: 10
+              max: 900
+              step: 10
+              unit_of_measurement: "s"
+
+        shutdown_tries:
+          name: "Shutdown tries"
+          default: 2
+          selector:
+            number:
+              min: 1
+              max: 5
+              step: 1
+
+        start_if_was_off:
+          name: "Start it afterwards even if it was already off"
+          description: "Off = a device that was off when the power cut began stays off."
+          default: false
+          selector:
+            boolean:
+
+    # ===========================================================================
+    # ④ POWER BACK
+    # ===========================================================================
+    power_back:
+      name: "④ Power back"
+      icon: mdi:power-cycle
+      collapsed: true
+      input:
+        power_on_script:
+          name: "Power-on script"
+          description: >-
+            Starts the device, e.g. made from the Device Power On blueprint.
+            Runs only if the device is still off. Empty = it starts by itself.
+          default: ""
+          selector:
+            entity:
+              domain: script
+
+        settle_wait:
+          name: "Let a shutdown in progress finish"
+          description: "Waits at most this long for the device to be either off or already running."
+          default: 5
+          selector:
+            number:
+              min: 0
+              max: 30
+              step: 1
+              unit_of_measurement: "min"
+
+        online_timeout:
+          name: "Wait for it to come online"
+          default: 12
+          selector:
+            number:
+              min: 1
+              max: 60
+              step: 1
+              unit_of_measurement: "min"
+
+        pause_automations:
+          name: "Automations to pause"
+          description: >-
+            Turned off when the UPS goes on battery, and on again at the end,
+            e.g. a Device Rescue for this device.
+          default: []
+          selector:
+            entity:
+              domain: automation
+              multiple: true
+
+    # ===========================================================================
+    # ⑤ ANNOUNCEMENTS
+    # ===========================================================================
+    announcements:
+      name: "⑤ Announcements"
+      icon: mdi:account-voice
+      collapsed: true
+      description: >-
+        Spoken messages through an announcement script (made from the Agent
+        Announce blueprint). With a prompt, the LLM writes the line and the text
+        is the fallback. An empty text is not spoken.
+      input:
+        announce_script:
+          name: "Announcement script"
+          description: "Empty = no spoken messages."
+          default: ""
+          selector:
+            entity:
+              domain: script
+
+        say_power_cut:
+          name: "Power cut"
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+        prompt_power_cut:
+          name: "Power cut: prompt"
+          description: "Empty = no LLM."
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+        say_shut_down:
+          name: "Shutting down"
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+        prompt_shut_down:
+          name: "Shutting down: prompt"
+          description: "Empty = no LLM."
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+        say_back:
+          name: "Back online"
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+        prompt_back:
+          name: "Back online: prompt"
+          description: "Empty = no LLM."
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+    # ===========================================================================
+    # ⑥ NOTIFICATIONS
+    # ===========================================================================
+    notifications:
+      name: "⑥ Notifications"
+      icon: mdi:bell
+      collapsed: true
+      description: >-
+        Written record. The texts can use {name}, {minutes} (the shutdown
+        delay), {power} (the power reading now) and {timeout} (the online
+        wait). An empty text sends nothing.
+      input:
+        persistent:
+          name: "Persistent notification"
+          description: "Shown in Home Assistant."
+          default: false
+          selector:
+            boolean:
+
+        notify_service:
+          name: "Mobile notification service"
+          description: "E.g. notify.mobile_app_phone. Empty = none."
+          default: ""
+          selector:
+            text:
+
+        title_cut:
+          name: "Title during the power cut"
+          default: "Power cut: {name}"
+          selector:
+            text:
+
+        title_back:
+          name: "Title when the power is back"
+          default: "Power back: {name}"
+          selector:
+            text:
+
+        note_power_cut:
+          name: "On battery"
+          default: "Mains is off. The {name} will shut down in {minutes} minutes if it doesn't come back."
+          selector:
+            text:
+              multiline: true
+
+        note_already_off:
+          name: "Was already off"
+          default: "Mains has been off for {minutes} minutes. The {name} was already off."
+          selector:
+            text:
+              multiline: true
+
+        note_shut_down:
+          name: "Shut down"
+          default: "Mains has been off for {minutes} minutes, so the {name} shut down cleanly. It will be started when power returns."
+          selector:
+            text:
+              multiline: true
+
+        note_not_shut_down:
+          name: "Did not shut down"
+          default: "Mains has been off for {minutes} minutes, but the {name} did not shut down (it draws {power} W). It will lose power when its UPS runs out."
+          selector:
+            text:
+              multiline: true
+
+        note_back:
+          name: "Back online"
+          default: "Mains is back and the {name} is running again."
+          selector:
+            text:
+              multiline: true
+
+        note_not_back:
+          name: "Not back"
+          default: "Mains is back, but the {name} is not online after {timeout} minutes. It may need its power button."
+          selector:
+            text:
+              multiline: true
+
+mode: restart
+max_exceeded: silent
+
+# Triggers that the condition below blocks still store a trace; keep enough
+# that a flickering mains doesn't push the real shutdown trace out.
+trace:
+  stored_traces: 20
+
+trigger_variables:
+  t_status: !input ups_status
+
+variables:
+  v_status: !input ups_status
+  v_low_now: !input low_battery_now
+  v_minutes: !input shutdown_delay
+  v_name: !input device_name
+  v_power: !input power_sensor
+  v_off: !input off_power
+  v_online: !input online_sensors
+  v_state: !input state_helper
+  v_shutdown: !input shutdown_script
+  v_shutdown_wait: !input shutdown_wait
+  v_tries: !input shutdown_tries
+  v_start_if_off: !input start_if_was_off
+  v_power_on: !input power_on_script
+  v_settle: !input settle_wait
+  v_timeout: !input online_timeout
+  v_pause: !input pause_automations
+  v_say: !input announce_script
+  v_say_cut: !input say_power_cut
+  v_prompt_cut: !input prompt_power_cut
+  v_say_down: !input say_shut_down
+  v_prompt_down: !input prompt_shut_down
+  v_say_back: !input say_back
+  v_prompt_back: !input prompt_back
+  v_persistent: !input persistent
+  v_notify: !input notify_service
+  v_title_cut: !input title_cut
+  v_title_back: !input title_back
+  v_note_cut: !input note_power_cut
+  v_note_already_off: !input note_already_off
+  v_note_down: !input note_shut_down
+  v_note_not_down: !input note_not_shut_down
+  v_note_back: !input note_back
+  v_note_not_back: !input note_not_back
+  v_codes: "{{ states(v_status).split() }}"
+  v_mains: "{{ 'OL' in v_codes and 'OB' not in v_codes }}"
+  v_note_id: "ups_power_cut_{{ this.entity_id | default('x') | replace('.', '_') }}"
+  v_has_starting: "{{ 'starting' in (state_attr(v_state, 'options') or []) }}"
+  # Which step this trigger starts ('' = none). The top-level condition and
+  # every branch read this one decision.
+  # - cut: on battery, from none; or from starting (a power cut while the
+  #   device is being started) while a run is active, so a later flicker in
+  #   the same power cut doesn't count as yet another cut.
+  # - shutdown: the delay has passed, or low battery, unless already shut down.
+  # - back: mains back (or Home Assistant started on mains) after a power cut.
+  # - started_on_battery: Home Assistant started during a power cut. The
+  #   template triggers only fire after being false, so after a restart on
+  #   battery neither "on_battery" nor "shutdown" would ever fire. Also when
+  #   the helper says shut_down but the device still draws power (a restart
+  #   in the middle of the shutdown, or a shutdown that failed).
+  # Low battery counts only on battery: an LB code on mains (after a long cut,
+  # while recharging) must not shut the device down.
+  v_step: >-
+    {%- set s = states(v_state) -%}
+    {%- set t = trigger.id | default('') -%}
+    {%- set running = ((this.attributes.current if this else 0) | int(0)) > 0 -%}
+    {%- set ob = 'OB' in v_codes -%}
+    {%- if t == 'on_battery' and (s == 'none' or (s == 'starting' and running)) -%}cut
+    {%- elif (t == 'shutdown' or (t == 'low_battery' and v_low_now and ob)) and s != 'shut_down' -%}shutdown
+    {%- elif t in ['restored', 'started'] and v_mains and s != 'none' -%}back
+    {%- elif t == 'started' and ob
+         and (s != 'shut_down' or states(v_power) | float(0) >= v_off | float(4)) -%}started_on_battery
+    {%- endif -%}
+
+triggers:
+  - id: on_battery
+    trigger: template
+    value_template: "{{ 'OB' in states(t_status).split() }}"
+  - id: shutdown
+    trigger: template
+    value_template: "{{ 'OB' in states(t_status).split() }}"
+    for:
+      minutes: !input shutdown_delay
+  - id: low_battery
+    trigger: template
+    value_template: "{{ 'LB' in states(t_status).split() }}"
+  - id: restored
+    trigger: template
+    value_template: >-
+      {{ 'OL' in states(t_status).split() and 'OB' not in states(t_status).split() }}
+    for:
+      minutes: !input restored_delay
+  # Fires on EVENT_HOMEASSISTANT_STARTED (checked in core 2026.12 source), so
+  # pyscript is loaded. An event trigger for homeassistant_started would only be
+  # armed in time from 2026.8 on.
+  - id: started
+    trigger: homeassistant
+    event: start
+
+# Only a trigger that one of the branches below acts on may start a run. With
+# mode: restart, every run that starts cancels the one in progress, so a trigger
+# that matches no branch (low battery while the shutdown is under way, a short
+# on-battery flicker) would drop the shutdown halfway. v_step decides both.
+conditions:
+  - alias: "A branch below acts on this trigger"
+    condition: template
+    value_template: "{{ v_step != '' }}"
+
+actions:
+  - choose:
+      # ── 1. On battery: pause, notify ──
+      - alias: "1 · On battery"
+        conditions:
+          - condition: template
+            value_template: "{{ v_step == 'cut' }}"
+        sequence: &cut_steps
+          # A power-on script still running (step 3, or one that outlived it)
+          # could switch the device on during this power cut.
+          - &stop_power_on
+            alias: "Stop a power-on script that may still be running"
+            if:
+              - condition: template
+                value_template: "{{ v_power_on != '' }}"
+            then:
+              - action: script.turn_off
+                continue_on_error: true
+                target:
+                  entity_id: "{{ v_power_on }}"
+          - alias: "From none: on battery (starting stays starting: restart still pending)"
+            if:
+              - condition: template
+                value_template: "{{ not is_state(v_state, 'starting') }}"
+            then:
+              - action: input_select.select_option
+                target:
+                  entity_id: "{{ v_state }}"
+                data:
+                  option: on_battery
+          - if:
+              - condition: template
+                value_template: "{{ v_pause | count > 0 }}"
+            then:
+              - action: automation.turn_off
+                target:
+                  entity_id: "{{ v_pause }}"
+                data:
+                  stop_actions: true
+          - variables:
+              note: "{{ v_note_cut | replace('{name}', v_name) | replace('{minutes}', v_minutes | string) }}"
+              title: "{{ v_title_cut | replace('{name}', v_name) }}"
+          - &notify
+            if:
+              - condition: template
+                value_template: "{{ note | trim != '' }}"
+            then:
+              - if:
+                  - condition: template
+                    value_template: "{{ v_persistent }}"
+                then:
+                  - action: persistent_notification.create
+                    data:
+                      notification_id: "{{ v_note_id }}"
+                      title: "{{ title }}"
+                      message: "{{ now().strftime('%H:%M') }}: {{ note }}"
+              - if:
+                  - condition: template
+                    value_template: "{{ v_notify | trim != '' }}"
+                then:
+                  - action: "{{ v_notify | trim }}"
+                    continue_on_error: true
+                    data:
+                      title: "{{ title }}"
+                      message: "{{ note }}"
+          - variables:
+              say: "{{ v_say_cut }}"
+              prompt: "{{ v_prompt_cut }}"
+          - &say
+            if:
+              - condition: template
+                value_template: "{{ v_say != '' and say | trim != '' }}"
+            then:
+              - action: script.turn_on
+                continue_on_error: true
+                target:
+                  entity_id: "{{ v_say }}"
+                data:
+                  variables:
+                    message: "{{ say }}"
+                    prompt: "{{ prompt }}"
+                    automatic: true
+
+      # ── 2. Still on battery, or low battery: shut it down ──
+      - alias: "2 · Shut down"
+        conditions:
+          - condition: template
+            value_template: "{{ v_step == 'shutdown' }}"
+        sequence: &shutdown_steps
+          - variables:
+              # It was being started when this power cut began: starting it
+              # again when mains returns is still this automation's job.
+              was_starting: "{{ is_state(v_state, 'starting') }}"
+          - *stop_power_on
+          - if:
+              - condition: template
+                value_template: "{{ v_pause | count > 0 }}"
+            then:
+              - action: automation.turn_off
+                target:
+                  entity_id: "{{ v_pause }}"
+                data:
+                  stop_actions: true
+          - variables:
+              title: "{{ v_title_cut | replace('{name}', v_name) }}"
+          - if:
+              - condition: template
+                value_template: "{{ states(v_power) | float(99) < v_off | float(4) }}"
+            then:
+              - alias: "Already off"
+                action: input_select.select_option
+                target:
+                  entity_id: "{{ v_state }}"
+                data:
+                  option: "{{ 'shut_down' if (v_start_if_off or was_starting) else 'on_battery' }}"
+              - variables:
+                  note: "{{ v_note_already_off | replace('{name}', v_name) | replace('{minutes}', v_minutes | string) }}"
+              - *notify
+              - stop: "Already off"
+          - action: input_select.select_option
+            target:
+              entity_id: "{{ v_state }}"
+            data:
+              option: shut_down
+          - variables:
+              say: "{{ v_say_down }}"
+              prompt: "{{ v_prompt_down }}"
+          - *say
+          - repeat:
+              sequence:
+                - action: "{{ v_shutdown }}"
+                  continue_on_error: true
+                - wait_template: "{{ states(v_power) | float(99) < v_off | float(4) }}"
+                  timeout:
+                    seconds: "{{ v_shutdown_wait | int(180) }}"
+                  continue_on_timeout: true
+              until:
+                - condition: template
+                  value_template: >-
+                    {{ states(v_power) | float(99) < v_off | float(4) or repeat.index >= v_tries | int(2) }}
+          - variables:
+              is_off: "{{ states(v_power) | float(99) < v_off | float(4) }}"
+              note: >-
+                {{ (v_note_down if is_off else v_note_not_down)
+                   | replace('{name}', v_name) | replace('{minutes}', v_minutes | string)
+                   | replace('{power}', states(v_power)) }}
+          - *notify
+
+      # ── 3. Mains back: start it, resume ──
+      - alias: "3 · Mains back"
+        conditions:
+          - condition: template
+            value_template: "{{ v_step == 'back' }}"
+        sequence:
+          - if:
+              - condition: template
+                value_template: "{{ states(v_state) in ['shut_down', 'starting'] }}"
+            then:
+              - alias: "Mark it as being started (a new power cut now counts as one)"
+                if:
+                  - condition: template
+                    value_template: "{{ v_has_starting }}"
+                then:
+                  - action: input_select.select_option
+                    target:
+                      entity_id: "{{ v_state }}"
+                    data:
+                      option: starting
+                else:
+                  - action: system_log.write
+                    continue_on_error: true
+                    data:
+                      level: warning
+                      logger: blueprints.ups_power_cut
+                      message: >-
+                        UPS Power Cut ({{ this.entity_id | default('?') }}): {{ v_state }}
+                        has no option 'starting', so a power cut while the device
+                        is being started isn't handled. Add the option.
+              - alias: "Let a shutdown in progress finish"
+                wait_template: >-
+                  {{ states(v_power) | float(99) < v_off | float(4)
+                     or (states(v_power) | float(0) >= v_off | float(4)
+                         and (v_online | count == 0 or v_online | select('has_value') | list | count > 0)) }}
+                timeout:
+                  minutes: "{{ v_settle | int(5) }}"
+                continue_on_timeout: true
+              - if:
+                  - condition: template
+                    value_template: "{{ v_power_on != '' and states(v_power) | float(99) < v_off | float(4) }}"
+                then:
+                  - action: script.turn_on
+                    target:
+                      entity_id: "{{ v_power_on }}"
+                    data:
+                      variables:
+                        automatic: true
+              - wait_template: >-
+                  {{ (v_online | select('has_value') | list | count > 0) if v_online | count > 0
+                     else states(v_power) | float(0) >= v_off | float(4) }}
+                timeout:
+                  minutes: "{{ v_timeout | int(12) }}"
+                continue_on_timeout: true
+              - variables:
+                  back: "{{ wait.completed }}"
+                  title: "{{ v_title_back | replace('{name}', v_name) }}"
+                  note: >-
+                    {{ (v_note_back if back else v_note_not_back)
+                       | replace('{name}', v_name) | replace('{timeout}', v_timeout | string)
+                       | replace('{power}', states(v_power)) }}
+              - *notify
+              - if:
+                  - condition: template
+                    value_template: "{{ back }}"
+                then:
+                  - variables:
+                      say: "{{ v_say_back }}"
+                      prompt: "{{ v_prompt_back }}"
+                  - *say
+          - action: input_select.select_option
+            target:
+              entity_id: "{{ v_state }}"
+            data:
+              option: none
+          - if:
+              - condition: template
+                value_template: "{{ v_pause | count > 0 }}"
+            then:
+              - action: automation.turn_on
+                target:
+                  entity_id: "{{ v_pause }}"
+
+      # ── 4. Home Assistant started during a power cut ──
+      # Does the work of steps 1 and 2, whose triggers can't fire after a
+      # restart on battery. The delay counts from the restart: how long the
+      # power cut has lasted isn't known.
+      - alias: "4 · Started on battery"
+        conditions:
+          - condition: template
+            value_template: "{{ v_step == 'started_on_battery' }}"
+        sequence:
+          - if:
+              - condition: template
+                value_template: "{{ is_state(v_state, 'none') }}"
+            then:
+              - sequence: *cut_steps
+          - if:
+              - condition: template
+                value_template: >-
+                  {{ not ('LB' in v_codes and v_low_now) and not is_state(v_state, 'shut_down') }}
+            then:
+              - alias: "Wait the shutdown delay, unless mains returns"
+                wait_template: "{{ 'OB' not in states(v_status).split() }}"
+                timeout:
+                  minutes: "{{ v_minutes | float(3) }}"
+                continue_on_timeout: true
+              - if:
+                  - condition: template
+                    value_template: "{{ wait.completed }}"
+                then:
+                  # The triggers above are armed again now and take over.
+                  - stop: "Off battery again"
+          - sequence: *shutdown_steps

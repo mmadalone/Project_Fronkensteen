@@ -23,6 +23,8 @@ blueprint:
 
     ### Recent changes
 
+    - **v8:** Error replies from the agent are no longer spoken
+    - **v7:** Fix post-snooze message that stopped the run (missing response_variable)
     - **v6:** Style guide compliance — section keys renamed (AP-09),
       section display names to circled numbers (AP-09), three-line dividers
       (AP-09), plural top-level keys (AP-10b), min_version bump (AP-22),
@@ -962,6 +964,16 @@ actions:
                 {% endif %}
             response_variable: wake_llm
             continue_on_error: true
+          # An error reply carries its message as speech. It isn't text to relay (AP-94).
+          - alias: "Drop an error reply (the fixed text is used)"
+            if:
+              - condition: template
+                value_template: >-
+                  {{ wake_llm is not defined
+                     or (wake_llm or {}).get('response', {}).get('response_type', '') == 'error' }}
+            then:
+              - variables:
+                  wake_llm: {response: {speech: {plain: {}}}}
 
           - alias: "Extract LLM response (fall back to static on any failure)"
             variables:
@@ -1295,6 +1307,7 @@ actions:
 
           - alias: "Wake-up TTS announcement (pass 2)"
             action: pyscript.tts_queue_speak
+            response_variable: _tts
             data:
               text: "{{ wake_message }}"
               voice: "{{ dispatch_voice }}"

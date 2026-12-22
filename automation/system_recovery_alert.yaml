@@ -1,18 +1,31 @@
 blueprint:
-  name: "AI System Recovery Alert (v2.2.0)"
+  name: "AI System Recovery Alert (v2.4.0)"
   author: madalone
   description: >-
     # AI System Recovery Alert
 
-    Fires when the self-healing recovery engine exhausts its retry budget
-    for a health category. Sends a persistent notification, optionally
-    pushes to a mobile device, and optionally announces via TTS using the
-    full voice stack (dispatcher, presence routing, follow-me bypass).
+    Fires when self-repair gives up on a health category: the repairs didn't
+    help, or the fault can't be repaired automatically. Sends a persistent
+    notification that says what is wrong and what to do, optionally pushes to
+    a mobile device, and optionally announces via TTS using the full voice
+    stack (dispatcher, presence routing, follow-me bypass).
 
     One instance is usually sufficient, but you can create multiple instances
     with different category filters or notification targets.
 
     ### Recent changes
+
+    - **v2.4.0:** Also alert for faults that can't be repaired automatically
+      (broken settings file, missing helpers); say what is wrong and what to
+      do; push wakes a sleeping Android phone; speaker volume is restored
+
+    - **v2.3.1:** Error replies from the agent are no longer spoken
+
+    - **v2.3.0:** Quiet hours for the spoken alert, ON by default (23:00–07:00);
+      notifications still go out. Fix the agent lookup and the fallback text,
+      which kept the alert silent.
+
+    - **v2.2.1:** Fix TTS step that stopped the run (missing response_variable)
 
     - **v2.2.0:** Per-instance overrides for the no-presence speaker —
       `no_presence_mode` (only when someone is home / also when nobody
@@ -52,7 +65,8 @@ blueprint:
           name: "Mobile Notification Service"
           description: >
             Mobile push target (e.g. notify.mobile_app_phone).
-            Leave empty to skip mobile push.
+            Leave empty to skip mobile push. Useful next to TTS: when the
+            speech system itself is broken, the spoken alert can't play.
           default: ""
           selector:
             text:
@@ -81,13 +95,14 @@ blueprint:
           name: "LLM announcement prompt"
           description: >-
             Instructions for how the AI should announce the recovery
-            failure. The blueprint appends the category, attempt count,
-            and grade as structured context. Keep this focused on tone
-            and brevity — data injection is automatic.
+            failure. The blueprint appends the category, what is wrong, what
+            to do, and the attempt count as structured context. Keep this
+            focused on tone and brevity — data injection is automatic.
           default: >-
-            A system recovery attempt has failed. Announce this briefly
-            and clearly as a system alert. Keep it to one or two sentences.
-            State which subsystem failed and that manual attention is needed.
+            Part of the AI system is broken and self-repair couldn't fix it.
+            Announce this briefly and clearly as a system alert. Keep it to one
+            or two sentences. Say what is wrong in plain words, without file
+            names or entity IDs, and that manual attention is needed.
           selector:
             text:
               multiline: true
@@ -96,12 +111,13 @@ blueprint:
           name: "TTS fallback text"
           description: >-
             Literal text spoken when the LLM fails to generate a response.
-            Standard Jinja template variables are available: evt_category,
-            evt_attempts, evt_grade. Examples: "System alert: {{ evt_category }}
-            recovery failed.", "Warning: {{ evt_category }} still down after
-            {{ evt_attempts }} tries.", "Recovery failed for {{ evt_category }}."
+            Standard Jinja template variables are available: evt_label (the
+            category in words), evt_problem, evt_advice, evt_category,
+            evt_attempts, evt_grade. Examples: "System alert: {{ evt_label }}
+            needs attention.", "Warning: {{ evt_problem }}.", "{{ evt_label }}
+            still down after {{ evt_attempts }} tries."
           default: >-
-            System alert: {{ evt_category }} recovery failed after {{ evt_attempts }} attempts.
+            System alert: self-repair couldn't fix {{ evt_label }}. Please check the notification.
           selector:
             text:
               multiline: true
@@ -253,6 +269,34 @@ blueprint:
           selector:
             boolean: {}
 
+        enable_quiet_hours:
+          name: "Quiet hours for the spoken alert"
+          description: >-
+            When enabled, the alert isn't spoken between the start and end
+            times below. The persistent notification and the mobile push
+            still go out.
+          default: true
+          selector:
+            boolean: {}
+
+        quiet_start:
+          name: "Quiet hours start"
+          description: >-
+            Time when quiet hours begin (e.g., 23:00). Only used when
+            quiet hours are enabled.
+          default: "23:00:00"
+          selector:
+            time: {}
+
+        quiet_end:
+          name: "Quiet hours end"
+          description: >-
+            Time when quiet hours end (e.g., 07:00). Only used when
+            quiet hours are enabled.
+          default: "07:00:00"
+          selector:
+            time: {}
+
     # ===========================================================================
     # ⑤ AGENT SELECTION
     # ===========================================================================
@@ -319,6 +363,17 @@ blueprint:
               domain: input_boolean
 
 variables:
+  # ── Event data ──
+  # First, because alert_fallback_text and alert_prompt may use it (AP-76).
+  evt_category: "{{ trigger.event.data.category | default('unknown') }}"
+  evt_attempts: "{{ trigger.event.data.attempts | default('?') }}"
+  evt_grade: "{{ trigger.event.data.grade | default('?') }}"
+  evt_label: "{{ evt_category | string | replace('_', ' ') }}"
+  evt_problem: "{{ trigger.event.data.problem | default('', true) or evt_label ~ ' is not working' }}"
+  evt_advice: "{{ trigger.event.data.advice | default('Look in the Home Assistant log.', true) }}"
+  # Other categories that fail for the same reason and get no alert of their own
+  evt_also: "{{ trigger.event.data.also | default([], true) }}"
+
   # ── Inputs ──
   enable_tts: !input enable_tts
   conversation_agent: !input conversation_agent
@@ -346,11 +401,9 @@ variables:
   v_bypass_follow_me: !input bypass_follow_me
   v_bypass_claim: !input bypass_claim_script
   v_bypass_release: !input bypass_release_script
-
-  # ── Event data ──
-  evt_category: "{{ trigger.event.data.category | default('unknown') }}"
-  evt_attempts: "{{ trigger.event.data.attempts | default('?') }}"
-  evt_grade: "{{ trigger.event.data.grade | default('?') }}"
+  enable_quiet: !input enable_quiet_hours
+  quiet_start_val: !input quiet_start
+  quiet_end_val: !input quiet_end
 
   # ── Presence resolution ──
   # No-presence speaker: this instance's own, else the house-wide one
@@ -397,6 +450,9 @@ triggers:
   - trigger: event
     event_type: ai_recovery_exhausted
     id: exhausted
+  - trigger: event
+    event_type: ai_recovery_alert
+    id: not_repairable
 
 conditions:
   - condition: template
@@ -406,7 +462,7 @@ conditions:
         true
       {% else %}
         {% set cats = filt.split(',') | map('trim') | list %}
-        {{ evt_category in cats }}
+        {{ ([evt_category] + (evt_also | default([], true) | list)) | select('in', cats) | list | count > 0 }}
       {% endif %}
 
 mode: queued
@@ -417,11 +473,17 @@ actions:
   - alias: "1 · Persistent notification"
     action: persistent_notification.create
     data:
-      title: "AI Recovery Failed: {{ evt_category }}"
+      title: "AI self-repair: {{ evt_label }}"
       message: >-
-        Recovery for **{{ evt_category }}** exhausted after
-        {{ evt_attempts }} attempts. Grade: {{ evt_grade }}.
-        Manual intervention required.
+        **What's wrong:** {{ evt_problem }}
+
+
+        **What to do:** {{ evt_advice }}
+
+
+        {% set n = evt_attempts | int(0) %}
+        {{ 'Self-repair tried ' ~ n ~ (' time' if n == 1 else ' times') ~ ' in the last hour.' if n > 0
+           else "Self-repair can't fix this kind of fault." }}
       notification_id: "ai_recovery_alert_{{ evt_category }}"
 
   # ── 2. Mobile Push (optional) ──
@@ -432,19 +494,41 @@ actions:
     then:
       - action: "{{ notify_target }}"
         data:
-          title: "AI Recovery Failed"
-          message: >-
-            {{ evt_category }} recovery exhausted
-            ({{ evt_attempts }} attempts). Grade: {{ evt_grade }}.
+          title: "AI self-repair: {{ evt_label }}"
+          message: "{{ evt_problem }}. {{ evt_advice }}"
+          # Android holds back a normal push until a sleeping phone wakes up.
+          # The channel is a notification type of its own on the phone, where you
+          # can set its sound or let it through Do Not Disturb. `confirmation`
+          # makes the phone report the arrival (mobile_app_notification_received).
+          data:
+            ttl: 0
+            priority: high
+            channel: AI self-repair
+            importance: high
+            confirmation: true
 
   # ── 3. TTS Announcement (optional — full voice stack) ──
   - alias: "3 · TTS announcement"
     if:
       - condition: template
         value_template: "{{ enable_tts and has_satellite }}"
+      - alias: "Quiet hours gate (skip if disabled)"
+        condition: template
+        value_template: >-
+          {% if not (enable_quiet | bool(false)) %}
+            true
+          {% else %}
+            {% set qs = today_at(quiet_start_val | default('23:00:00')) %}
+            {% set qe = today_at(quiet_end_val | default('07:00:00')) %}
+            {% if qs < qe %}
+              {{ not (qs <= now() < qe) }}
+            {% else %}
+              {{ qe <= now() < qs }}
+            {% endif %}
+          {% endif %}
     then:
       # ── 3a. Dispatcher resolution ──
-      - alias: "3a · Resolve agent via dispatcher"
+      - alias: "3a · Resolve agent (dispatcher or chosen assistant)"
         if:
           - condition: template
             value_template: "{{ use_dispatch }}"
@@ -455,15 +539,19 @@ actions:
             data:
               intent_text: "system recovery alert"
               source_satellite: "{{ target_satellite }}"
-          - variables:
-              dispatch_persona: "{{ (dispatch_result | default({})).get('persona', '') }}"
-              dispatch_voice: "{{ (dispatch_result | default({})).get('tts_engine', '') }}"
-              dispatch_tts_voice: "{{ (dispatch_result | default({})).get('tts_voice', '') }}"
         else:
-          - variables:
-              dispatch_persona: ""
-              dispatch_voice: ""
-              dispatch_tts_voice: ""
+          - action: pyscript.agent_dispatch
+            response_variable: dispatch_result
+            continue_on_error: true
+            data:
+              pipeline_name: "{{ conversation_agent }}"
+      - variables:
+          dispatch_agent: "{{ (dispatch_result | default({})).get('agent', '') }}"
+          dispatch_persona: "{{ (dispatch_result | default({})).get('persona', '') }}"
+          dispatch_voice: >-
+            {{ (dispatch_result | default({})).get('tts_engine', '')
+               or 'tts.home_assistant_cloud' }}
+          dispatch_tts_voice: "{{ (dispatch_result | default({})).get('tts_voice', '') }}"
 
       # ── 3b. Claim follow-me bypass ──
       - alias: "3b · Claim follow-me bypass"
@@ -477,25 +565,42 @@ actions:
               owner: "{{ this.entity_id }}"
 
       # ── 3c. LLM announcement via conversation.process ──
-      - alias: "3c · Generate announcement via LLM"
-        action: conversation.process
-        response_variable: llm_response
-        continue_on_error: true
-        data:
-          agent_id: >-
-            {% if use_dispatch and dispatch_persona | default('') != '' %}
-              {{ dispatch_persona }}
-            {% else %}
-              {{ conversation_agent }}
-            {% endif %}
-          text: >-
-            {{ alert_prompt }}
+      # An agent_id that HA doesn't know is a configuration error, which
+      # continue_on_error doesn't cover. The dispatcher's budget and bypass
+      # fallbacks can return a plain name, so check that the agent exists.
+      # The [MARKER] keeps assist_tts_reroute from answering this text aloud.
+      - alias: "3c · Generate announcement via LLM (if the agent exists)"
+        if:
+          - condition: template
+            value_template: >-
+              {% set a = dispatch_agent | default('', true) | string %}
+              {{ a.startswith('conversation.') and states[a] is not none }}
+        then:
+          - action: conversation.process
+            response_variable: llm_response
+            continue_on_error: true
+            data:
+              agent_id: "{{ dispatch_agent }}"
+              text: >-
+                [NOTIFICATION — SYSTEM ALERT] {{ alert_prompt }}
 
-            --- SYSTEM ALERT DATA ---
-            Category: {{ evt_category }}
-            Attempts: {{ evt_attempts }}
-            Grade: {{ evt_grade }}
-            Time: {{ now().strftime('%H:%M') }}
+                --- SYSTEM ALERT DATA ---
+                Category: {{ evt_label }}
+                What is wrong: {{ evt_problem }}
+                What to do: {{ evt_advice }}
+                Repair attempts: {{ evt_attempts }}
+                Grade: {{ evt_grade }}
+                Time: {{ now().strftime('%H:%M') }}
+          # An error reply carries its message as speech. It isn't text to relay (AP-94).
+          - alias: "Drop an error reply (the fixed text is used)"
+            if:
+              - condition: template
+                value_template: >-
+                  {{ llm_response is not defined
+                     or (llm_response or {}).get('response', {}).get('response_type', '') == 'error' }}
+            then:
+              - variables:
+                  llm_response: {response: {speech: {plain: {}}}}
 
       - variables:
           _announcement: >-
@@ -510,6 +615,7 @@ actions:
       # ── 3d. TTS delivery via queue ──
       - alias: "3d · Speak via TTS queue"
         action: pyscript.tts_queue_speak
+        response_variable: _tts_result
         continue_on_error: true
         data:
           text: "{{ _announcement }}"
@@ -518,6 +624,7 @@ actions:
           target_mode: explicit
           target: "{{ target_satellite }}"
           volume_level: "{{ tts_output_vol | float(0) }}"
+          restore_volume: "{{ tts_output_vol | float(0) > 0 }}"
           announce: "{{ tts_announce_mode | bool(false) }}"
           duck: "{{ not v_bypass_ducking }}"
           priority: 1

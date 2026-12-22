@@ -40,7 +40,7 @@ The Agent Dispatcher is DC-7 of the Voice Context Architecture. It discovers ava
 - `input_text.ai_handoff_persona_aliases` — Comma-separated alias=persona pairs for handoff detection
 - `input_number.ai_conversation_continuity_window` — Minutes to maintain conversation continuity
 - `input_select.ai_dispatcher_era_{late_night,morning,afternoon,evening}` — Per-era persona selection (dynamically populated with discovered personas + "none" + "rotate")
-- `input_boolean.ai_budget_fallback_active` — Budget exhaustion flag (early return to homeassistant agent)
+- `input_boolean.ai_budget_fallback_active` — Budget exhaustion flag (early return with the fallback agent)
 - `input_text.ai_context_user_persona_{user}` — User's preferred persona (L1 preference, read at Priority 5)
 - `input_select.ai_keyword_agent_select` — Dashboard: selected agent for keyword management
 - `input_number.ai_dispatcher_cache_ttl` — Cache TTL in seconds (default: 300)
@@ -63,5 +63,5 @@ Pairs with `packages/ai_agent_dispatcher.yaml` which defines the routing helpers
 - Pipeline cache is rebuilt on startup and can be manually refreshed via `dispatcher_reload_cache`. Cache invalidation is not automatic when pipelines change in HA UI.
 - The routing priority chain is strict: Priority 0 (handoff) always wins over Priority 1 (wake word), which wins over Priority 2 (continuity), etc. The first match short-circuits.
 - Topic affinity keywords are stored in L2 memory with key pattern `dispatch_keywords:{persona}`. They can be auto-generated from whisper interaction logs or manually added via the dashboard.
-- Budget fallback (I-46): when `ai_budget_fallback_active` is ON, the dispatcher returns `{agent: homeassistant, reason: budget_fallback}` immediately, bypassing all routing logic.
+- Budget fallback (I-46): when `ai_budget_fallback_active` is ON, the dispatcher skips all routing and returns the agent from `input_text.ai_budget_fallback_agent` with `reason: budget_fallback` and `pipeline_name`. That setting takes an assistant's name or an agent ID; anything unknown becomes `conversation.home_assistant`, with a warning in the log.
 - Degradation mode: after 3 consecutive cache load failures, the dispatcher enters BYPASS mode (`input_boolean.ai_dispatcher_bypass_mode` turns ON). Cache recovery automatically exits bypass mode.

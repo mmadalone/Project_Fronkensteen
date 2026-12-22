@@ -4,6 +4,7 @@
   "after_dependencies": ["assist_pipeline", "energy", "recorder", "rest", "scrape"],
   "codeowners": ["@mmadalone"],
   "config_flow": true,
+  "dependencies": ["conversation"],
   "documentation": "https://github.com/mmadalone/Project_Fronkensteen",
   "integration_type": "service",
   "iot_class": "calculated",

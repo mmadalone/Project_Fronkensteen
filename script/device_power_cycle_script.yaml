@@ -1,23 +1,42 @@
 blueprint:
-  name: "Device Power Cycle (manual script)"
-  description: |
-    ## Version 1.0
+  name: "Device Power Cycle (v2.0.0)"
+  author: madalone
+  description: >-
+    # Device Power Cycle
 
-    SCRIPT: Turn off a switch, wait, turn it back on. Manual on-demand
-    power cycle for devices like speakers, routers, or smart plugs.
+    Turns a switch or smart plug off, waits, and turns it back on. For
+    speakers, routers, or a frozen computer on a smart plug.
 
-    For scheduled automatic power cycling, use the `device_power_cycle`
-    automation blueprint instead.
+    Optional safety: with a power sensor it leaves a device alone that is
+    already switched off (drawing almost nothing), so a deliberate shutdown
+    stays off. It retries until the switch is really back on, and says so if
+    it is not.
+
+    Works as the last remedy of the Device Rescue blueprint. Returns
+    `cycled` (true/false) and `detail`.
+
+    For scheduled power cycling, use the `device_power_cycle` automation
+    blueprint instead.
+
+    ### Recent changes
+
+    - **v2.0.0:** Power check, leave-off option, switch-on retries,
+      announcements, notification when it does not come back on, response.
+      Defaults keep the old behaviour.
+
+    - **v1.0:** Off, wait, on.
 
   domain: script
-  author: Madalone + Assistant
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/script/device_power_cycle_script.yaml
   homeassistant:
     min_version: "2024.10.0"
 
   input:
+    # ===========================================================================
+    # ① DEVICE
+    # ===========================================================================
     core:
-      name: "① Configuration"
+      name: "① Device"
       icon: mdi:restart
       collapsed: false
       input:
@@ -38,16 +57,249 @@ blueprint:
               max: 300
               unit_of_measurement: seconds
 
+        device_name:
+          name: "Device name"
+          description: "Used in notifications, e.g. file server."
+          default: "device"
+          selector:
+            text:
+
+    # ===========================================================================
+    # ② SAFETY
+    # ===========================================================================
+    safety:
+      name: "② Safety"
+      icon: mdi:shield-check
+      collapsed: true
+      description: >-
+        When to leave the device alone, and how hard to try to switch it back on.
+      input:
+        power_sensor:
+          name: "Power sensor"
+          description: >-
+            The plug's power reading in W. Empty = no power check.
+          default: ""
+          selector:
+            entity:
+              domain: sensor
+
+        min_power:
+          name: "Only if it draws at least"
+          description: >-
+            Below this the device counts as switched off and is left alone.
+          default: 4
+          selector:
+            number:
+              min: 0
+              max: 500
+              step: 0.5
+              unit_of_measurement: "W"
+
+        leave_off:
+          name: "Leave it alone when the switch is off"
+          description: >-
+            Off = a switch that is off gets switched on at the end anyway.
+          default: false
+          selector:
+            boolean:
+
+        on_attempts:
+          name: "Switch-on attempts"
+          description: >-
+            Tries again until the switch reports on.
+          default: 6
+          selector:
+            number:
+              min: 1
+              max: 20
+              step: 1
+
+        on_retry_delay:
+          name: "Between attempts"
+          default: 5
+          selector:
+            number:
+              min: 1
+              max: 60
+              step: 1
+              unit_of_measurement: "s"
+
+    # ===========================================================================
+    # ③ ANNOUNCEMENTS
+    # ===========================================================================
+    announcements:
+      name: "③ Announcements"
+      icon: mdi:account-voice
+      collapsed: true
+      description: >-
+        Spoken messages through an announcement script (made from the Agent
+        Announce blueprint). With a prompt, the LLM writes the line and the text
+        is the fallback. An empty text is not spoken.
+      input:
+        announce_script:
+          name: "Announcement script"
+          description: "Empty = no spoken messages."
+          default: ""
+          selector:
+            entity:
+              domain: script
+
+        start_text:
+          name: "Before cutting the power"
+          default: "Cutting the power for a moment."
+          selector:
+            text:
+              multiline: true
+
+        start_prompt:
+          name: "Before cutting the power: prompt"
+          description: "Empty = no LLM."
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+        skipped_text:
+          name: "Left alone"
+          description: "When the device is already off."
+          default: "It is switched off, so I left its power alone."
+          selector:
+            text:
+              multiline: true
+
+        skipped_prompt:
+          name: "Left alone: prompt"
+          description: "Empty = no LLM."
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+        failed_text:
+          name: "Did not come back on"
+          default: "The power did not come back on. Someone has to switch it on."
+          selector:
+            text:
+              multiline: true
+
+        failed_prompt:
+          name: "Did not come back on: prompt"
+          description: "Empty = no LLM. Best left empty: this message has to be clear."
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+    # ===========================================================================
+    # ④ NOTIFICATIONS
+    # ===========================================================================
+    notifications:
+      name: "④ Notifications"
+      icon: mdi:bell
+      collapsed: true
+      description: >-
+        Only when the switch does not come back on.
+      input:
+        persistent:
+          name: "Persistent notification"
+          default: true
+          selector:
+            boolean:
+
+        notify_service:
+          name: "Mobile notification service"
+          description: "E.g. notify.mobile_app_phone. Empty = none."
+          default: ""
+          selector:
+            text:
+
 mode: single
 max_exceeded: silent
+
+fields:
+  automatic:
+    name: Automatic
+    description: "On: the announcement script respects its quiet hours."
+    default: false
+    selector:
+      boolean: {}
 
 variables:
   target_switch: !input target_switch
   delay_seconds: !input delay_seconds
+  v_name: !input device_name
+  v_power: !input power_sensor
+  v_min_power: !input min_power
+  v_leave_off: !input leave_off
+  v_attempts: !input on_attempts
+  v_retry_delay: !input on_retry_delay
+  v_say: !input announce_script
+  v_start_text: !input start_text
+  v_start_prompt: !input start_prompt
+  v_skipped_text: !input skipped_text
+  v_skipped_prompt: !input skipped_prompt
+  v_failed_text: !input failed_text
+  v_failed_prompt: !input failed_prompt
+  v_persistent: !input persistent
+  v_notify: !input notify_service
+  v_automatic: "{{ automatic | default(false) | bool(false) }}"
 
 sequence:
+  - alias: "Is the switch reachable?"
+    if:
+      - condition: template
+        value_template: "{{ not has_value(target_switch) }}"
+    then:
+      - variables:
+          result: {cycled: false, detail: "the switch is unavailable"}
+      - stop: "The switch is unavailable"
+        response_variable: result
+
+  - alias: "Leave a device alone that is already off"
+    variables:
+      off_reason: >-
+        {% if v_leave_off and is_state(target_switch, 'off') %}the switch is off
+        {% elif v_power != '' and has_value(v_power) and states(v_power) | float(0) < v_min_power | float(4) %}it draws only {{ states(v_power) }} W, so it is switched off
+        {% endif %}
+  - if:
+      - condition: template
+        value_template: "{{ off_reason | trim != '' }}"
+    then:
+      - if:
+          - condition: template
+            value_template: "{{ v_say != '' and v_skipped_text | trim != '' }}"
+        then:
+          - action: script.turn_on
+            continue_on_error: true
+            target:
+              entity_id: "{{ v_say }}"
+            data:
+              variables:
+                message: "{{ v_skipped_text }}"
+                prompt: "{{ v_skipped_prompt }}"
+                automatic: "{{ v_automatic }}"
+      - variables:
+          result: {cycled: false, detail: "{{ off_reason | trim }}"}
+      - stop: "Left alone"
+        response_variable: result
+
+  - if:
+      - condition: template
+        value_template: "{{ v_say != '' and v_start_text | trim != '' }}"
+    then:
+      - action: script.turn_on
+        continue_on_error: true
+        target:
+          entity_id: "{{ v_say }}"
+        data:
+          variables:
+            message: "{{ v_start_text }}"
+            prompt: "{{ v_start_prompt }}"
+            automatic: "{{ v_automatic }}"
+
   - alias: "Turn off device"
     action: switch.turn_off
+    continue_on_error: true
     target:
       entity_id: "{{ target_switch }}"
 
@@ -55,7 +307,62 @@ sequence:
     delay:
       seconds: "{{ delay_seconds | int(60) }}"
 
-  - alias: "Turn on device"
-    action: switch.turn_on
-    target:
-      entity_id: "{{ target_switch }}"
+  - alias: "Turn on device, until it reports on"
+    repeat:
+      sequence:
+        - action: switch.turn_on
+          continue_on_error: true
+          target:
+            entity_id: "{{ target_switch }}"
+        - delay:
+            seconds: "{{ v_retry_delay | int(5) }}"
+      until:
+        - condition: template
+          value_template: "{{ is_state(target_switch, 'on') or repeat.index >= v_attempts | int(6) }}"
+
+  - if:
+      - condition: template
+        value_template: "{{ is_state(target_switch, 'on') }}"
+    then:
+      - variables:
+          result: {cycled: true, detail: "power cycled"}
+      - stop: "Done"
+        response_variable: result
+
+  # Still off: this needs a person
+  - variables:
+      note: "{{ v_name }}: the power did not come back on after a power cycle ({{ target_switch }} is {{ states(target_switch) }})."
+  - if:
+      - condition: template
+        value_template: "{{ v_persistent }}"
+    then:
+      - action: persistent_notification.create
+        data:
+          title: "Power cycle failed: {{ v_name }}"
+          message: "{{ now().strftime('%H:%M') }}: {{ note }}"
+  - if:
+      - condition: template
+        value_template: "{{ v_notify | trim != '' }}"
+    then:
+      - action: "{{ v_notify | trim }}"
+        continue_on_error: true
+        data:
+          title: "Power cycle failed: {{ v_name }}"
+          message: "{{ note }}"
+  - if:
+      - condition: template
+        value_template: "{{ v_say != '' and v_failed_text | trim != '' }}"
+    then:
+      - action: script.turn_on
+        continue_on_error: true
+        target:
+          entity_id: "{{ v_say }}"
+        data:
+          variables:
+            message: "{{ v_failed_text }}"
+            prompt: "{{ v_failed_prompt }}"
+            automatic: "{{ v_automatic }}"
+  - variables:
+      result: {cycled: false, detail: "the switch did not come back on"}
+  - stop: "Did not come back on"
+    response_variable: result

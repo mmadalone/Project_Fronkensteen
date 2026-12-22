@@ -1,5 +1,5 @@
 # =============================================================================
-# Notification Replay (v2.2.0)
+# Notification Replay (v2.2.1)
 # =============================================================================
 # On-demand replay of the last notification through the Follow-Me pipeline.
 # Reads the current state of the notification sensor, resolves presence,
@@ -10,7 +10,7 @@
 # =============================================================================
 
 blueprint:
-  name: "Notification Replay (v2.2.0)"
+  name: "Notification Replay (v2.2.1)"
   author: madalone
   description: >
     # Notification Replay
@@ -24,6 +24,11 @@ blueprint:
     message with full sender alias support.
 
     Call it from a dashboard button, a voice intent, or any automation.
+
+    ### v2.2.1
+    - Error replies from the agent are no longer spoken; the fixed line is used.
+    - The speaker's volume is restored after a replay again (v2.0.0 had
+      dropped that, so the speaker stayed at the replay volume).
 
     ### v2.2.0
     - **Per-instance overrides** — `no_presence_mode` (default "Also when
@@ -336,11 +341,9 @@ blueprint:
         tts_output_volume:
           name: TTS output volume (optional)
           description: >-
-            Optional. Fixed volume level (0.0–1.0) passed to the TTS
-            queue. The queue sets this volume before playback but does
-            NOT restore it afterward — VA satellites set their own
-            volume on the next voice interaction. Set to 0 to disable
-            (satellite plays at its current volume).
+            Optional. Fixed volume level (0.0–1.0) for the replay. The
+            previous volume is restored a few seconds after it ends.
+            Set to 0 to disable (satellite plays at its current volume).
           default: 0.0
           selector:
             number:
@@ -871,6 +874,16 @@ sequence:
             {{ sensor_context }}
             --- END ENVIRONMENT CONTEXT ---
             {% endif %}
+      # An error reply carries its message as speech. It isn't text to relay (AP-94).
+      - alias: "Drop an error reply (the fixed text is used)"
+        if:
+          - condition: template
+            value_template: >-
+              {{ llm_result is not defined
+                 or (llm_result or {}).get('response', {}).get('response_type', '') == 'error' }}
+        then:
+          - variables:
+              llm_result: {response: {speech: {plain: {}}}}
 
       - alias: "6a · Extract LLM response with defensive fallback"
         variables:
@@ -935,6 +948,7 @@ sequence:
           target: "{{ target_satellite }}"
           volume_level: >-
             {{ tts_output_vol | float(0) if tts_output_vol | float(0) > 0 else None }}
+          restore_volume: "{{ tts_output_vol | float(0) > 0 }}"
           announce: "{{ tts_announce | bool(false) }}"
 
   # ---------------------------------------------------------------------------

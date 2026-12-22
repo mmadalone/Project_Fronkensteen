@@ -311,6 +311,9 @@ def _extract_speech_from_response(resp: dict) -> str:
     response = resp.get("response")
     if not isinstance(response, dict):
         return ""
+    # An error reply carries its message as speech. It isn't text to relay (AP-94).
+    if response.get("response_type") == "error":
+        return ""
     speech = response.get("speech")
     if not isinstance(speech, dict):
         return ""

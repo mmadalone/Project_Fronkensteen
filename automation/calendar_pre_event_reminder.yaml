@@ -10,6 +10,8 @@ blueprint:
     Gated by kill switch and presence.
 
     ### Recent changes
+    - **v1.2:** New setting "Too old after" for reminders held during a phone call
+    - **v1.1:** Fix direct TTS step, which never spoke (missing response_variable)
     - **v1:** Initial blueprint — replaces automation from ai_calendar_promotion.yaml
   domain: automation
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/calendar_pre_event_reminder.yaml
@@ -158,6 +160,32 @@ blueprint:
               min: 0
               max: 4
               step: 1
+
+        message_max_age:
+          name: Too old after (minutes)
+          description: >-
+            An announcement that has to wait, for example while somebody is on
+            the phone, is dropped when it is older than this. "Use the
+            house-wide setting" follows the AI TTS Too Old After helper;
+            alerts (priority 0 and 1) are then never too old. Pick a value or
+            type a number of minutes.
+          default: house
+          selector:
+            select:
+              custom_value: true
+              options:
+                - label: "Use the house-wide setting"
+                  value: house
+                - label: "5 minutes"
+                  value: "5"
+                - label: "15 minutes"
+                  value: "15"
+                - label: "30 minutes"
+                  value: "30"
+                - label: "60 minutes"
+                  value: "60"
+                - label: "Never too old"
+                  value: "0"
 
     # ===========================================================================
     # ⑤ PRIVACY
@@ -334,16 +362,19 @@ actions:
           voice: "{{ _tts_engine }}"
           voice_id: "{{ _tts_voice_id }}"
           priority: "{{ _tts_priority | int(2) }}"
+          max_age_minutes: !input message_max_age
           target_mode: "presence"
           duck: "{{ not bypass_ducking }}"
     else:
       - alias: "Announce event reminder via direct TTS"
         continue_on_error: true
         action: pyscript.tts_queue_speak
+        response_variable: _tts_result
         data:
           text: >-
             Hey, heads up — you've got {{ _event_name }} coming up soon.
           voice: "{{ _tts_engine }}"
           voice_id: "{{ _tts_voice_id }}"
           priority: "{{ _tts_priority | int(2) }}"
+          max_age_minutes: !input message_max_age
           duck: "{{ not bypass_ducking }}"

@@ -169,7 +169,7 @@ automation/*.yaml -> /config/blueprints/automation/madalone/
 script/*.yaml     -> /config/blueprints/script/madalone/
 ```
 
-**80 automation blueprints + 36 script blueprints.** These are templates — they don't do anything until you create instances (Step 12).
+**83 automation blueprints + 38 script blueprints.** These are templates — they don't do anything until you create instances (Step 12).
 
 ---
 
@@ -466,8 +466,8 @@ Some blueprints default to a script by its entity ID. Create each script below f
 
 | Script ID | Create from | Used by |
 |-----------|-------------|---------|
-| `script.refcount_bypass_claim` | `refcount_bypass_claim.yaml` | 12 blueprints that speak through the TTS queue (`notification_follow_me.yaml`, `voice_handoff.yaml`, `wake-up-guard.yaml`, …) |
-| `script.refcount_bypass_release` | `refcount_bypass_release.yaml` | The same 12 blueprints |
+| `script.refcount_bypass_claim` | `refcount_bypass_claim.yaml` | 13 blueprints that speak through the TTS queue (`notification_follow_me.yaml`, `voice_handoff.yaml`, `wake-up-guard.yaml`, …) |
+| `script.refcount_bypass_release` | `refcount_bypass_release.yaml` | The same 13 blueprints |
 | `script.wake_guard_tts_speak` | `voice_wake_guard_tts_router.yaml` | `wake-up-guard.yaml` |
 | `script.wake_guard_stop_cleanup` | `voice_wake_guard_cleanup.yaml` | `wake-up-guard.yaml` |
 | `script.voice_play_bedtime_audiobook` | `voice_play_bedtime_audiobook.yaml` | `mass_llm_enhanced_assist_blueprint_en.yaml` |

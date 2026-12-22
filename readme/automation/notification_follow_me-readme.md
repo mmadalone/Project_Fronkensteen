@@ -304,6 +304,7 @@ When a messaging notification arrives on your phone (WhatsApp, Signal, SMS, or a
 | Enable notification threshold | false | Gate TTS against user's notification threshold preference (`input_text.ai_context_user_notify_threshold_{user}`) |
 | `bypass_ducking` | `false` | Skip volume ducking on other speakers during TTS |
 | Notification priority level | 3 | TTS queue priority (0=emergency … 4=ambient); used for queue ordering and threshold gating |
+| Too old after (minutes) | `house` | "Too old after": an announcement that had to wait longer, for example during a phone call, is dropped. `house` = `input_number.ai_tts_max_age_minutes` (alerts never), `0` = never, or a number of minutes |
 
 ## Technical Notes
 
@@ -320,6 +321,7 @@ When a messaging notification arrives on your phone (WhatsApp, Signal, SMS, or a
 
 ## Changelog
 
+- **v3.23.0:** New input `message_max_age` ("Too old after"): what had to wait too long during a phone call is dropped.
 - **v3.22.0:** New `no_presence_mode` input (section 2): `home` (default, previous behaviour), `always` (also when nobody is home) or `never` (skip the no-presence speaker for this instance; `fallback_mode` applies). New `presence_down_threshold` input: `house` (default) follows the house-wide threshold, `all`, or a typed number of this automation's own presence sensors. Replaces the old known limit that an instance could not refuse the house-wide speaker
 - **v3.21.0:** New `no_presence_speaker` input (section 2) -- when presence is down or no sensor sees anyone and someone is home, announcements go to this speaker, else the house-wide `input_text.ai_no_presence_speaker`. Covers the main flow, reminder loop and watchdog. `fallback_mode` (push/silent) now applies only when no no-presence speaker is available. Bug fix: the reminder gate read an undefined `fallback_mode` variable, so reminders never took the mobile-push fallback; it now reads `fallback`
 - **v3.20.1:** Fix HA 2026.6+ regression that silently broke every announcement -- core attribute keys became an `EntityStateAttribute` StrEnum, so a rendered attributes dict stopped being a valid Python literal and HA quietly degraded it to a string inside `variables:` blocks (surfacing later as `'str object' has no attribute 'get'`). `_attrs`, `_r_attrs` and `_dismiss_lr` now round-trip through `| to_json | from_json`

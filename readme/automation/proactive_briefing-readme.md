@@ -181,7 +181,7 @@ Unified briefing blueprint that replaces both `proactive_briefing_morning` and `
 |-------|---------|-------------|
 | `use_dispatcher` | `true` | Use agent dispatcher for persona selection |
 | `conversation_agent` | `Rick` | Pipeline when dispatcher is disabled |
-| `ducking_flag` | `input_boolean.ai_ducking_flag` | Ducking active flag |
+| `ducking_flag` | `sensor.ai_ducking_flag` | Ducking active flag |
 | `duck_guard_enabled` | `input_boolean.ai_duck_guard_enabled` | Duck guard system toggle |
 
 </details>

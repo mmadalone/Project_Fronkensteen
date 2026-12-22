@@ -98,7 +98,7 @@ Persona-agnostic therapy session management supporting individual and couple mod
 - Pyscript modules: `therapy_session` (`therapy_session_start`, `therapy_session_end`, `therapy_session_report`), `voice_handoff` (`voice_handoff_register_restore`), `tts_queue` (`tts_queue_speak`), `voice_session`
 - A therapy pipeline variant (e.g., "Doctor Portuondo - Therapy") configured in Assist Pipelines
 - `input_boolean.ai_therapy_mode` (session toggle)
-- `input_boolean.ai_continuous_conversation_active` (mic cycling)
+- `sensor.ai_continuous_conversation_active` (mic cycling)
 - Assist Satellite entity + media player speaker
 
 ## Installation
@@ -189,7 +189,7 @@ Default therapy system prompt:
 | `bypass_ducking` | `false` | Skip volume ducking on other speakers during TTS |
 | `silence_media_url` | _(empty)_ | URL to a silent audio file for echo-free mic reopen |
 | `suppress_toggles` | `[]` | Input booleans to turn OFF during therapy. Restored on session end |
-| `continuous_conversation_entity` | `input_boolean.ai_continuous_conversation_active` | Input boolean that keeps the mic cycling |
+| `continuous_conversation_entity` | `sensor.ai_continuous_conversation_active` | Sensor that keeps the mic cycling while it is `on`. Must be a sensor |
 | `follow_me_entity` | _(empty)_ | Input boolean for follow-me notification system |
 | `voice_mood_entity` | _(empty)_ | Input boolean for voice mood modulation |
 
@@ -220,7 +220,8 @@ Default therapy system prompt:
 
 - **Mode:** `single` / `max_exceeded: silent` -- only one therapy session at a time
 - **Continuous loop:** Repeats while timeout not reached, toggle ON, budget above floor, continuous conversation active, no-speech count < 3, TTS fail count < 3
-- **No-speech detection:** 3-strike exit. If satellite cycle completes in < 12 seconds, increments counter. Longer interactions reset it
+- **No-speech detection:** 3-strike exit. A turn counts as speech when the agent answered since the mic opened (`sensor.ai_last_conversation_response`), however short it was.
+- **Ending by voice:** a goodbye of yours as a sentence of its own ("Goodbye", "Adiós, doctor") ends the session. "That's all" or a goodbye inside a story doesn't, and neither does one from the therapist, or one said to another satellite.
 - **Pipeline switch:** Saves current pipeline, switches to therapy variant, registers restore with voice_handoff for automatic recovery
 - **ESP injection:** Extra system prompt rebuilt every mic cycle with session context, couple turn history, and active speaker
 - **Test mode:** 3-minute timeout, skips privacy/budget gates, prefixes memory keys, announces state transitions, optional single-cycle exit

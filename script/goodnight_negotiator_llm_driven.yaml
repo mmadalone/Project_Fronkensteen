@@ -4,6 +4,8 @@ blueprint:
   description: |
     ![Header](https://raw.githubusercontent.com/mmadalone/Project_Fronkensteen/main/images/header/goodnight_negotiator_llm_driven-header.jpeg)
 
+    v2.0.1 — Error replies from the agent are no longer spoken; the fixed line is used.
+
     v2.0.0 — Full Rules of Acquisition compliance pass.
 
     LLM-driven goodnight routine with resilient satellite handling.
@@ -751,6 +753,16 @@ sequence:
                   {{ v_opening_default_prompt }}
                 {% endif %}
             response_variable: pre_llm
+          # An error reply carries its message as speech. It isn't text to relay (AP-94).
+          - alias: "Drop an error reply (the fixed text is used)"
+            if:
+              - condition: template
+                value_template: >-
+                  {{ pre_llm is not defined
+                     or (pre_llm or {}).get('response', {}).get('response_type', '') == 'error' }}
+            then:
+              - variables:
+                  pre_llm: {response: {speech: {plain: {}}}}
 
           - alias: "Opening extract — parse LLM response with fallback"
             variables:
@@ -816,6 +828,16 @@ sequence:
                         {{ _pfx }}
                         {{ v_tv_ask_prompt }}
                     response_variable: tv_q
+                  # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                  - alias: "Drop an error reply (the fixed text is used)"
+                    if:
+                      - condition: template
+                        value_template: >-
+                          {{ tv_q is not defined
+                             or (tv_q or {}).get('response', {}).get('response_type', '') == 'error' }}
+                    then:
+                      - variables:
+                          tv_q: {response: {speech: {plain: {}}}}
 
                   - alias: "TV ask extract — parse question with fallback"
                     variables:
@@ -990,6 +1012,16 @@ sequence:
                         {{ _pfx }}
                         {{ v_devices_ask_prompt }}
                     response_variable: dev_q
+                  # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                  - alias: "Drop an error reply (the fixed text is used)"
+                    if:
+                      - condition: template
+                        value_template: >-
+                          {{ dev_q is not defined
+                             or (dev_q or {}).get('response', {}).get('response_type', '') == 'error' }}
+                    then:
+                      - variables:
+                          dev_q: {response: {speech: {plain: {}}}}
 
                   - alias: "Devices ask extract — parse question with fallback"
                     variables:
@@ -1397,6 +1429,16 @@ sequence:
                         {{ _pfx }}
                         {{ v_music_ask_prompt }}
                     response_variable: m_q
+                  # An error reply carries its message as speech. It isn't text to relay (AP-94).
+                  - alias: "Drop an error reply (the fixed text is used)"
+                    if:
+                      - condition: template
+                        value_template: >-
+                          {{ m_q is not defined
+                             or (m_q or {}).get('response', {}).get('response_type', '') == 'error' }}
+                    then:
+                      - variables:
+                          m_q: {response: {speech: {plain: {}}}}
 
                   - alias: "Music ask extract — parse question with fallback"
                     variables:
@@ -1702,6 +1744,16 @@ sequence:
                   {{ v_closing_default_prompt }}
                 {% endif %}
             response_variable: final_llm
+          # An error reply carries its message as speech. It isn't text to relay (AP-94).
+          - alias: "Drop an error reply (the fixed text is used)"
+            if:
+              - condition: template
+                value_template: >-
+                  {{ final_llm is not defined
+                     or (final_llm or {}).get('response', {}).get('response_type', '') == 'error' }}
+            then:
+              - variables:
+                  final_llm: {response: {speech: {plain: {}}}}
 
           - alias: "Closing extract — parse LLM response with fallback"
             variables:

@@ -105,3 +105,40 @@ jobs:
       # only shrink: a new ID fails, and so does a baseline entry already fixed.
       - name: Check shipped files for hardcoded entity IDs
         run: python3 scripts/check_hardcoded_entities.py .
+
+  sensor_targets:
+    name: Sensor Switch Targets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install PyYAML
+        run: pip install pyyaml==6.0.2
+
+      # Runtime helpers became sensors in March 2026. input_boolean.turn_on on
+      # a sensor does nothing and only logs a warning: therapy and interview
+      # sessions ended the moment they began, for nine months (AP-99).
+      - name: Check that no input_* action targets a sensor
+        run: python3 scripts/check_sensor_targets.py .
+
+  startup_triggers:
+    name: Startup Triggers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install PyYAML
+        run: pip install pyyaml==6.0.2
+
+      # An event trigger on homeassistant_started never fires at boot before
+      # HA 2026.8 (triggers are armed inside that event's handler). It was
+      # switched back and forth three times in 2026; `homeassistant: start`
+      # works on every version (AP-105).
+      - name: Check that no trigger waits for the homeassistant_started event
+        run: python3 scripts/check_startup_triggers.py .

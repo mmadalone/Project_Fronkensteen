@@ -40,7 +40,7 @@ Note: The `@event_trigger("ai_handoff_request")` listener is disabled -- the `vo
 - `input_text.ai_last_agent_name` -- Last agent name (used for self-handoff detection and source persona)
 - `sensor.ai_last_interaction` -- Output: agent name as state; attrs `handoff_reason`, `handoff_source`, `topic` updated via `set_last_interaction()`. Read for context in greeting prompt.
 - `input_select.ai_handoff_llm_lines_mode` -- Default LLM lines mode (static/ha_text_ai/pipeline_agent/conversation_agent)
-- `input_boolean.ai_continuous_conversation_active` -- Stop signal for continuous conversation loop
+- `sensor.ai_continuous_conversation_active` -- Stop signal for continuous conversation loop
 - `input_boolean.ai_test_mode` -- Test mode
 
 ## Package Pairing

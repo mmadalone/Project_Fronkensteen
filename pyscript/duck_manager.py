@@ -40,6 +40,11 @@ from shared_utils import build_result_entity_name, load_entity_config
 # v1.1.16: crash recovery resumes paused media only when the snapshot is at
 #   most SNAPSHOT_RESUME_MAX_AGE_S (10 min) old; volumes are always restored.
 #   The snapshot records saved_at; older files fall back to their mtime.
+# 2026-12-20: speakers come back at the volume they really had. The module
+#   remembers what it sent to each speaker and what it put back, instead of
+#   guessing from the value: a volume at or below the duck level used to count
+#   as "already ducked" and came back at 50%, and the raised volume of the
+#   announcement players counted as a change by the user and stayed (AP-102).
 # =============================================================================
 
 RESULT_ENTITY = "sensor.ai_duck_manager_status"
@@ -48,6 +53,8 @@ SNAPSHOT_FILE = Path("/config/pyscript/duck_snapshot.json")
 # than this. Older (HA was down a while): volumes are restored, media stays
 # paused, so music doesn't start on its own hours later.
 SNAPSHOT_RESUME_MAX_AGE_S = 600
+SAME_VOLUME = 0.02             # speakers round: closer than this is the same volume
+LATE_REPORT_S = 10.0           # an Echo reports a volume 3-5 s after it was set
 
 # ── State ─────────────────────────────────────────────────────────────────────
 _satellite_triggers = []       # holds factory-created trigger references (keep alive)
@@ -61,6 +68,8 @@ _sat_sessions: dict = {}       # satellite_entity → session_id
 _last_duck_event: dict = {}    # {source, detail, duck_time, restore_time, duration_s, sessions}
 _volume_aliases: dict = {}     # I-24: native_entity → ma_entity (same physical device)
 _reverse_aliases: dict = {}    # I-24: ma_entity → native_entity
+_sent: dict = {}               # entity_id → last volumes we sent, [(volume, time), ...]
+_put_back: dict = {}           # entity_id → (volume it was put back to, time)
 result_entity_name: dict = {}
 
 
@@ -344,29 +353,77 @@ async def _load_volume_aliases():
 
 # ── Volume Helpers ────────────────────────────────────────────────────────────
 
-def _capture_volume(entity_id: str, guard_ducked: bool = True):
-    """Read current volume_level. Returns float or None.
-
-    If guard_ducked is True and the captured volume is at or below the
-    configured duck level, return the default fallback volume instead —
-    the speaker is almost certainly already ducked from a prior cycle.
-    """
+def _capture_volume(entity_id: str):
+    """Read current volume_level. Returns float or None."""
     try:
         attrs = state.getattr(entity_id)  # noqa: F821
         if attrs and "volume_level" in attrs:
-            vol = float(attrs["volume_level"])
-            if guard_ducked and vol <= _get_duck_volume():
-                default = _get_default_volume()
-                log.info(  # noqa: F821
-                    f"duck_manager: {entity_id} volume {vol:.2f} "
-                    f"<= duck level {_get_duck_volume():.2f} — "
-                    f"using default {default:.2f} (likely already ducked)"
-                )
-                return default
-            return vol
+            return float(attrs["volume_level"])
     except Exception:
         pass
     return None
+
+
+def _read_volume(entity_id: str):
+    """Volume of a speaker and the entity it was read from: (volume, entity).
+
+    I-24: the alias (Music Assistant entity of the same device) comes first,
+    it has the freshest volume.
+    """
+    alias_id = _volume_aliases.get(entity_id)
+    if alias_id:
+        vol = _capture_volume(alias_id)
+        if vol is not None:
+            return vol, alias_id
+    return _capture_volume(entity_id), entity_id
+
+
+def _note_sent(entity_id: str, volume: float) -> None:
+    """Remember a volume we gave a speaker (the last four are enough)."""
+    _sent[entity_id] = (_sent.get(entity_id) or [])[-3:] + [(float(volume), time.time())]
+
+
+def _is_ours(entity_id: str, volume: float, any_age: bool = False) -> bool:
+    """Is this a volume we gave the speaker ourselves, and not somebody's change?
+
+    The latest one counts, and earlier ones while a slow speaker can still
+    report them.
+    """
+    sent = _sent.get(entity_id) or []
+    for i, (vol, when) in enumerate(sent):
+        if abs(vol - volume) > SAME_VOLUME:
+            continue
+        if any_age or i == len(sent) - 1 or time.time() - when < LATE_REPORT_S:
+            return True
+    return False
+
+
+def _changed_since(entity_id: str, when: float) -> bool:
+    """Has the entity reported anything new since then?"""
+    try:
+        return state.get(f"{entity_id}.last_updated").timestamp() > when  # noqa: F821
+    except Exception:
+        return True
+
+
+def _original_volume(entity_id: str, volume: float, source: str) -> float:
+    """The volume to go back to, given what the speaker reports now.
+
+    Normally just that, however low. Only when the last ducking ended moments
+    ago, or the speaker hasn't reported since, it can still show the volume we
+    gave it for that ducking. Then it's the one we put back.
+    """
+    last = _put_back.get(entity_id)
+    if (last is None or abs(volume - last[0]) <= SAME_VOLUME
+            or not _is_ours(entity_id, volume, any_age=True)):
+        return volume
+    if time.time() - last[1] < LATE_REPORT_S or not _changed_since(source, last[1]):
+        log.info(  # noqa: F821
+            f"duck_manager: {entity_id} still shows {volume:.2f} from the last "
+            f"ducking — using {last[0]:.2f}, which it was put back to"
+        )
+        return last[0]
+    return volume
 
 
 def _is_playing(entity_id: str) -> bool:
@@ -432,6 +489,7 @@ async def _save_snapshot():
     data = {
         "volumes": dict(_volume_snapshot),
         "was_playing": dict(_was_playing),
+        "sent": {e: s[-1][0] for e, s in _sent.items() if s and e in _volume_snapshot},
         "saved_at": time.time(),
     }
     _save_snapshot_sync(data, str(SNAPSHOT_FILE))
@@ -491,19 +549,9 @@ async def _capture_and_duck(skip_duck_entity: str = "") -> None:
     pass1_captures = {}
     for entity_id in all_players:
         if entity_id not in _volume_snapshot:
-            vol = None
-            alias_id = _volume_aliases.get(entity_id)
-            if alias_id:
-                vol = _capture_volume(alias_id)
-                if vol is not None:
-                    log.info(  # noqa: F821
-                        f"duck_manager: {entity_id} — using alias volume "
-                        f"{vol:.2f} from {alias_id}"
-                    )
-            if vol is None:
-                vol = _capture_volume(entity_id)
+            vol, read_from = _read_volume(entity_id)
             if vol is not None:
-                pass1_captures[entity_id] = vol
+                pass1_captures[entity_id] = _original_volume(entity_id, vol, read_from)
     with _lock:
         for entity_id, vol in pass1_captures.items():
             if entity_id not in _volume_snapshot:
@@ -596,7 +644,12 @@ async def _capture_and_duck(skip_duck_entity: str = "") -> None:
             if entity_id not in _volume_snapshot:
                 log.warning(f"duck_manager: skipping duck for {entity_id} — no volume captured")  # noqa: F821
                 continue
+            if _volume_snapshot[entity_id] <= duck_vol:
+                # Quieter than the duck level already: lowering would raise it
+                _note_sent(entity_id, _volume_snapshot[entity_id])
+                continue
             try:
+                _note_sent(entity_id, duck_vol)
                 await service.call("media_player", "volume_set",  # noqa: F821
                                    entity_id=entity_id, volume_level=duck_vol)
                 ducked_count += 1
@@ -610,6 +663,7 @@ async def _capture_and_duck(skip_duck_entity: str = "") -> None:
             log.warning(f"duck_manager: skipping announce boost for {entity_id} — no volume captured")  # noqa: F821
             continue
         try:
+            _note_sent(entity_id, announce_vol)
             await service.call("media_player", "volume_set",  # noqa: F821
                                entity_id=entity_id, volume_level=announce_vol)
             boosted_count += 1
@@ -714,8 +768,8 @@ async def _restore_and_verify() -> None:
     if not saved_snapshot and not paused_players:
         log.warning("duck_manager: nothing to restore (empty snapshot)")  # noqa: F821
         try:
-            await service.call("input_boolean", "turn_off",  # noqa: F821
-                               entity_id="sensor.ai_ducking_flag")
+            state.set("sensor.ai_ducking_flag", "off",  # noqa: F821
+                      new_attributes={"icon": "mdi:duck", "friendly_name": "AI Ducking Flag"})
         except Exception:
             pass
         return
@@ -723,34 +777,35 @@ async def _restore_and_verify() -> None:
     # Pass 1: restore all volumes (skip user-adjusted entities)
     # I-24: Before restoring, check if the volume was changed during the duck
     # session.  Read from alias (MA entity) first, then fall back to the
-    # entity itself.  If current volume differs from both the snapshot AND the
-    # duck volume, something intentionally changed it — restore to that instead.
-    duck_vol = _get_duck_volume()
+    # entity itself.  If current volume differs from the snapshot AND isn't one
+    # we set ourselves, something intentionally changed it — keep that instead.
     skipped_user = []
+    targets = {}  # entity_id → volume it really gets
     for entity_id, vol in saved_snapshot.items():
         if entity_id in user_adjusted:
             skipped_user.append(entity_id)
+            _put_back.pop(entity_id, None)
             continue
         restore_vol = vol
-        # Check alias first (fresher for MA-targeted changes)
-        alias_id = _volume_aliases.get(entity_id)
-        current_vol = None
-        if alias_id:
-            current_vol = _capture_volume(alias_id, guard_ducked=False)
-        # Fall back to the entity itself (covers non-aliased entities)
-        if current_vol is None:
-            current_vol = _capture_volume(entity_id, guard_ducked=False)
+        current_vol, source = _read_volume(entity_id)
         if (current_vol is not None
-                and abs(current_vol - duck_vol) > 0.02
-                and abs(current_vol - vol) > 0.02):
-            source = alias_id or entity_id
+                and not _is_ours(entity_id, current_vol)
+                and abs(current_vol - vol) > SAME_VOLUME):
             log.info(  # noqa: F821
                 f"duck_manager: {entity_id} — volume changed during duck "
                 f"({vol:.2f} → {current_vol:.2f} via {source}), "
                 f"restoring to current value"
             )
             restore_vol = current_vol
+        targets[entity_id] = restore_vol
+        sent = _sent.get(entity_id) or [(None, 0)]
+        left_alone = (sent[-1][0] is not None and abs(sent[-1][0] - restore_vol) < 0.005
+                      and current_vol is not None and abs(current_vol - restore_vol) < 0.005)
+        _put_back[entity_id] = (restore_vol, time.time())
+        if left_alone:
+            continue
         try:
+            _note_sent(entity_id, restore_vol)
             await service.call("media_player", "volume_set",  # noqa: F821
                                entity_id=entity_id, volume_level=restore_vol)
         except Exception as exc:
@@ -769,17 +824,20 @@ async def _restore_and_verify() -> None:
     # Wait for players to process
     await asyncio.sleep(1.5)
 
-    # Pass 2: verify and retry (skip user-adjusted)
+    # Pass 2: verify and retry. Against the volume it really got: a change
+    # kept above was undone here. Not when somebody turned it meanwhile.
     retried = []
-    for entity_id, target_vol in saved_snapshot.items():
-        if entity_id in user_adjusted:
+    for entity_id, target_vol in targets.items():
+        if entity_id in _user_adjusted_during_duck:
+            _put_back.pop(entity_id, None)
             continue
-        current = _capture_volume(entity_id, guard_ducked=False)
+        current = _capture_volume(entity_id)
         if current is None:
             log.warning(f"duck_manager: {entity_id} volume unreadable, skipping retry")  # noqa: F821
             continue
         if abs(current - target_vol) > 0.05:
             try:
+                _note_sent(entity_id, target_vol)
                 await service.call("media_player", "volume_set",  # noqa: F821
                                    entity_id=entity_id, volume_level=target_vol)
                 retried.append(entity_id)
@@ -1216,7 +1274,7 @@ async def duck_manager_status(notify: bool = False):
 # ── I-22: User Adjustment Marker ──────────────────────────────────────────────
 
 @service(supports_response="only")  # noqa: F821
-async def duck_manager_mark_user_adjusted(entity_id: str = ""):
+async def duck_manager_mark_user_adjusted(entity_id: str = "", detected: bool = False):
     """
     yaml
     name: Duck Manager Mark User Adjusted
@@ -1231,6 +1289,15 @@ async def duck_manager_mark_user_adjusted(entity_id: str = ""):
         selector:
           entity:
             domain: media_player
+      detected:
+        name: Detected
+        description: >-
+          The caller only saw the volume change and can't tell who did it.
+          Then a volume that the duck manager set itself is not marked.
+        required: false
+        default: false
+        selector:
+          boolean:
     """
     if _is_test_mode():
         log.info("duck_manager [TEST]: would mark %s as user-adjusted", entity_id)  # noqa: F821
@@ -1250,6 +1317,12 @@ async def duck_manager_mark_user_adjusted(entity_id: str = ""):
             f"{entity_id} → {resolved_id}"
         )
 
+    if detected:
+        current = _capture_volume(entity_id)
+        if current is None or _is_ours(resolved_id, current):
+            return {"status": "noop", "op": "mark_user_adjusted",
+                    "reason": "own_change", "entity_id": resolved_id}
+
     _user_adjusted_during_duck.add(resolved_id)
     if resolved_id != entity_id:
         _user_adjusted_during_duck.add(entity_id)
@@ -1264,9 +1337,12 @@ async def duck_manager_mark_user_adjusted(entity_id: str = ""):
 
 # ── Duck Guard: Blueprint Snapshot Update ─────────────────────────────────────
 
-@service(supports_response="only")  # noqa: F821
+# "optional", not "only": blueprints call it without asking for the reply, and "only"
+# stops their whole run, even with continue_on_error (AP-61, AP-92).
+@service(supports_response="optional")  # noqa: F821
 async def duck_manager_update_snapshot(entity_id: str = "",
-                                       volume_level: float = -1.0):
+                                       volume_level: float = -1.0,
+                                       detected: bool = False):
     """
     yaml
     name: Duck Manager Update Snapshot
@@ -1293,6 +1369,15 @@ async def duck_manager_update_snapshot(entity_id: str = "",
             min: 0
             max: 1
             step: 0.01
+      detected:
+        name: Detected
+        description: >-
+          The volume was read from the speaker, not chosen. Then a volume that
+          the duck manager set itself is not stored.
+        required: false
+        default: false
+        selector:
+          boolean:
     """
     # Returns: {status, op, entity_id?, old_volume?, new_volume?, reason?, error?}
     if _is_test_mode():
@@ -1320,6 +1405,10 @@ async def duck_manager_update_snapshot(entity_id: str = "",
             f"duck_manager: update_snapshot alias resolved "
             f"{entity_id} → {resolved_id}"
         )
+
+    if detected and _is_ours(resolved_id, float(volume_level)):
+        return {"status": "noop", "op": "update_snapshot",
+                "reason": "own_change", "entity_id": entity_id}
 
     # Entity not in snapshot — not part of duck group, nothing to update
     with _lock:
@@ -1401,6 +1490,7 @@ async def _duck_manager_startup():
     if snapshot:
         # Popped first, so an old flat-format snapshot never treats it as a volume.
         saved_at = snapshot.pop("saved_at", None)
+        sent = snapshot.pop("sent", None)
         try:
             age = time.time() - float(saved_at)
         except (TypeError, ValueError):
@@ -1422,6 +1512,15 @@ async def _duck_manager_startup():
             f"duck_manager: crash recovery — restoring "
             f"{len(_volume_snapshot)} volumes"
         )
+        # What we had set before the restart. Files from before 2026-12-20
+        # don't say; then it was the duck or the announcement level.
+        announce_players = _get_announcement_players()
+        for entity_id in _volume_snapshot:
+            level = (sent or {}).get(entity_id)
+            if level is None:
+                level = (_get_announcement_volume() if entity_id in announce_players
+                         else _get_duck_volume())
+            _note_sent(entity_id, level)
         await _restore_and_verify()
 
     # Clear stale state

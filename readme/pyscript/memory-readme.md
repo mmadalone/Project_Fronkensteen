@@ -73,7 +73,7 @@ The central persistence layer for the entire Voice Context Architecture. Manages
 - `input_number.ai_semantic_blend_weight` — 0-100, controls FTS vs. semantic balance in blended search
 - `input_number.ai_semantic_similarity_threshold` — Minimum similarity score for vector results (default: 0.7)
 - `input_number.ai_embedding_dimensions` — Vector dimensions (default: 512)
-- `input_boolean.ai_embedding_reindex_needed` — When ON, `memory_embed_batch` drops and recreates `mem_vec`
+- `sensor.ai_embedding_reindex_needed` — When ON, `memory_embed_batch` drops and recreates `mem_vec`
 - `input_text.ai_memory_search_query` — Dashboard search input
 - `input_text.ai_memory_edit_key` / `_value` / `_tags` / `_scope` — Dashboard editor fields
 - `input_boolean.ai_memory_context_enabled` — Master toggle for L1 context injection (default: on)

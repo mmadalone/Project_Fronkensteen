@@ -1,5 +1,5 @@
 # =============================================================================
-# Project Sync Blueprint (v2) — Orchestrates project_promote.py
+# Project Sync Blueprint (v3) — Orchestrates project_promote.py
 # =============================================================================
 # Periodic sync of /config/projects/*.md → L2 memory → L1 sensors → hot context
 # Thin orchestration wrapper — all logic lives in pyscript/project_promote.py
@@ -13,7 +13,7 @@
 # =============================================================================
 
 blueprint:
-  name: "AI Project Sync (v2)"
+  name: "AI Project Sync (v3)"
   description: >
     ![Image](https://raw.githubusercontent.com/mmadalone/Project_Fronkensteen/main/images/header/project_sync-header.jpeg)
 
@@ -28,6 +28,7 @@ blueprint:
 
     ### Recent changes
 
+    - **v3:** The startup step also runs on Home Assistant before 2026.8 (its trigger never fired there)
     - **v2:** Every-N-minutes schedule, Sync Now button, status-change alerts,
       stale notice cleared on recovery, unused folder setting removed
     - **v1:** Initial blueprint
@@ -155,10 +156,10 @@ triggers:
       - unknown
       - unavailable
 
-  # ── 3. Startup (fires after all integrations finish setup) ──
+  # ── 3. Startup (fires once HA has started, on every version: AP-105) ──
   - id: startup
-    trigger: event
-    event_type: homeassistant_started
+    trigger: homeassistant
+    event: start
 
   # ── 4. A project's status changed (fired by project_promote.py) ──
   - id: status_change

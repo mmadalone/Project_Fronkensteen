@@ -32,13 +32,10 @@ automation:
       Core updates (apk packages and pip packages are wiped on container rebuild).
     mode: single
     triggers:
-      # Fire AFTER all integrations (incl. pyscript) finish setup —
-      # `homeassistant: event: start` fires too early and pyscript.reload
-      # is not yet registered when the action runs. Per pyscript docs:
-      # "Startup occurs when the EVENT_HOMEASSISTANT_STARTED event is
-      # fired, which is after everything else is initialized and ready."
-      - trigger: event
-        event_type: homeassistant_started
+      # Fires once HA has started, on every version (an event trigger on
+      # homeassistant_started never fires before HA 2026.8: AP-105).
+      - trigger: homeassistant
+        event: start
     actions:
       - alias: "Install fluidsynth if missing"
         action: shell_command.ai_music_install_fluidsynth

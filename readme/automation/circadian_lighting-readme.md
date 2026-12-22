@@ -75,7 +75,7 @@ Per-room automation that continuously adjusts light color temperature and bright
 - Home Assistant 2024.10.0+
 - Lights supporting `color_temp` color mode (others are silently skipped)
 - `input_boolean` for per-instance kill switch
-- `input_boolean.ai_bedtime_active` (sleep mode trigger)
+- `sensor.ai_bedtime_active` (sleep mode trigger)
 - `sun.sun` entity (built-in)
 
 ## Installation
@@ -121,7 +121,7 @@ Per-room automation that continuously adjusts light color temperature and bright
 
 | Input | Default | Description |
 |-------|---------|-------------|
-| `bedtime_entity` | `input_boolean.ai_bedtime_active` | Boolean that signals bedtime is active |
+| `bedtime_entity` | `sensor.ai_bedtime_active` | Boolean that signals bedtime is active |
 | `sleep_brightness_pct` | `5` | Brightness during sleep mode (1–30%) |
 | `sleep_color_temp_kelvin` | `2200` | Color temperature during sleep mode. Very warm (1800–2500 K) |
 

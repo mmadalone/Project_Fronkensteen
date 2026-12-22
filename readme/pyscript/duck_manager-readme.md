@@ -7,11 +7,11 @@ Reference-counted session-based volume ducking for media players. The first sess
 | Service | Parameters | Returns | Description |
 |---------|-----------|---------|-------------|
 | `pyscript.duck_manager_duck` | `source` (default "external"), `detail` | `{status, op, session_id}` | Start a ducking session. Captures and ducks on the first session. Returns a session_id for later restore. `supports_response="only"` |
-| `pyscript.duck_manager_restore` | `session_id`, `wait_for_playback` (default true) | `{status, op, restored, remaining_sessions}` | End a ducking session. Waits for announcement players to finish, then restores volumes when the last session ends. `supports_response="only"` |
+| `pyscript.duck_manager_restore` | `session_id`, `wait_for_playback` (default true) | `{status, op, restored, remaining_sessions}` | End a ducking session. With `wait_for_playback`, waits for the announcement players to finish, then restores volumes when the last session ends. The TTS queue passes `false`: it waits for its own speech first (since 2026-12-20). `supports_response="only"` |
 | `pyscript.duck_manager_force_restore` | _(none)_ | `{status, op}` | Emergency: clear all sessions and restore volumes immediately. Used for recovery from stuck ducking state. `supports_response="optional"` |
 | `pyscript.duck_manager_status` | `notify` (default false) | `{status, op, active_sessions, sessions, snapshot_entries, snapshot, ducking_flag, last_duck_event}` | Debug: returns all active sessions, volume snapshot, and flag state. With `notify: true`, also posts the report as a persistent notification (the dashboard button sets it). `supports_response="optional"` |
-| `pyscript.duck_manager_mark_user_adjusted` | `entity_id` | `{status, op, entity_id}` | I-22: Mark a media player as user-adjusted during ducking. On restore, its volume will not be reset to the pre-duck level. `supports_response="only"` |
-| `pyscript.duck_manager_update_snapshot` | `entity_id`, `volume_level` | `{status, op, entity_id, old_volume, new_volume}` | Duck guard: update the snapshot for a media player so restore uses the new volume instead of the stale pre-duck level. Called by blueprints after `volume_set` during active ducking. Returns `noop` if not ducking or entity not in snapshot. `supports_response="only"` |
+| `pyscript.duck_manager_mark_user_adjusted` | `entity_id`, `detected` (bool, default false) | `{status, op, entity_id, reason?}` | I-22: Mark a media player as user-adjusted during ducking. On restore, its volume will not be reset to the pre-duck level. With `detected: true` (the caller only saw the volume change, like Volume Sync) a volume that the duck manager set itself is ignored (`reason: own_change`). `supports_response="only"` |
+| `pyscript.duck_manager_update_snapshot` | `entity_id`, `volume_level`, `detected` (bool, default false: the volume was read from the speaker, not chosen; the duck manager's own volumes are then ignored) | `{status, op, entity_id, old_volume, new_volume}` | Duck guard: update the snapshot for a media player so restore uses the new volume instead of the stale pre-duck level. Called by blueprints after `volume_set` during active ducking. Returns `noop` if not ducking or entity not in snapshot. `supports_response="only"` |
 
 ## Triggers
 
@@ -24,6 +24,7 @@ Reference-counted session-based volume ducking for media players. The first sess
 ## Key Functions
 
 - `_capture_and_duck()` — Two-pass volume capture: Pass 1 reads volumes (with I-24 alias resolution — prefers MA entity volume over native for same-device entities), Pass 2 uses buddy fallback or default volume for devices that failed to report. Then sets duck/announcement volumes.
+- `_original_volume()` / `_is_ours()` — What was the volume really? The module remembers the last volumes it sent to each speaker and the one it put back. Only a speaker that still shows a volume from the last ducking (a late report, or nothing reported since) gets the remembered one; otherwise the real volume counts, however low. Speakers quieter than the duck level are left alone.
 - `_restore_and_verify()` — Two-pass restore: Pass 1 re-reads alias/entity volume before restoring — if something changed it during the duck session, restores to the current value instead of the stale snapshot. Pass 2 verifies and retries any that didn't stick. Skips user-adjusted entities (I-22).
 - `_wait_for_announcements_done()` — Dynamic or fixed-delay wait for TTS playback to finish before restoring. Dynamic mode polls announcement player states with 250ms intervals.
 - `_build_volume_alias_map()` — I-24: Scans entity registry to auto-discover Music Assistant entities that wrap duck group / announcement members (same physical device, different HA integration). Two matching patterns: (A) shared `unique_id` across platforms (Sonos ↔ MA), (B) MA `unique_id` equals the native entity's `entity_id` (ESPHome/SpotifyPlus HA Player Provider). Cached at startup.
@@ -33,7 +34,7 @@ Reference-counted session-based volume ducking for media players. The first sess
 ## State Dependencies
 
 - `input_boolean.ai_duck_manager_enabled` — Kill switch
-- `input_boolean.ai_ducking_flag` — Set ON during active ducking, used by volume_sync to skip synchronization
+- `sensor.ai_ducking_flag` — Set ON during active ducking, used by volume_sync to skip synchronization
 - `entity_config.yaml` `duck.group` — List of media players to duck (moved from `input_text` in Phase 2)
 - `entity_config.yaml` `duck.announcement_players` — List of players to boost for TTS (moved from `input_text` in Phase 2)
 - `entity_config.yaml` `duck.satellites` — List of satellites that trigger ducking (moved from `input_text` in Phase 2)
@@ -42,6 +43,7 @@ Reference-counted session-based volume ducking for media players. The first sess
 - `input_number.ai_duck_watchdog_timeout` — Seconds before watchdog force-restores (default: 120)
 - `input_select.ai_tts_restore_mode` — Restore timing: `fixed` or `dynamic`
 - `input_number.ai_duck_restore_delay` / `ai_duck_restore_timeout` / `ai_duck_post_buffer` — Restore timing parameters
+- These four apply when `wait_for_playback` is on: after a conversation with a voice satellite, and for outside callers. `_wait_for_announcements_done()` only watches `duck.announcement_players`, and it looks once at the start: a speaker that hasn't reported `playing` yet counts as finished, and the post buffer follows. That's why the TTS queue no longer relies on it (2026-12-20: Kodi came back 2.5 s before the end of an answer).
 - `input_select.ai_duck_behavior` — I-39: `volume`, `pause`, or `both`
 - `input_number.ai_duck_pre_delay_ms` — I-21: Pre-delay before first duck (0-2000ms)
 - `input_boolean.ai_duck_allow_manual_override` — I-22: Whether user volume changes during duck are respected

@@ -2,13 +2,13 @@
 # Budget Fallback — Per-Satellite Pipeline Switch
 # =============================================================================
 # When ai_budget_fallback_active turns ON:
-#   1. Save current pipeline to shared JSON helper
-#   2. Switch satellite to fallback pipeline (default: Davis)
+#   1. Save current pipeline as this satellite's own attribute
+#   2. Switch satellite to fallback pipeline (default: the house-wide one)
 #   3. Optional TTS announcement via HA Cloud
 #
 # When ai_budget_fallback_active turns OFF (midnight reset or manual):
-#   1. Restore saved pipeline from JSON helper
-#   2. Clean up JSON entry
+#   1. Restore the saved pipeline from that attribute
+#   2. Clear the attribute
 #
 # One instance per satellite. Follows same per-satellite pattern as
 # voice_handoff.yaml. Does NOT extend voice_handoff because that blueprint
@@ -16,7 +16,8 @@
 #
 # Requires:
 #   - input_boolean.ai_budget_fallback_active (set by exhaustion automation)
-#   - input_text.ai_budget_saved_pipelines (shared JSON storage)
+#   - sensor.ai_budget_saved_pipelines (one attribute per satellite, kept
+#     across restarts by pyscript/state_bridge.py)
 #   - pyscript/tts_queue.py (tts_queue_speak for announcement)
 # =============================================================================
 blueprint:
@@ -26,6 +27,16 @@ blueprint:
     saves the current pipeline and switches to a fallback pipeline.
     Restores when the flag turns OFF (midnight reset or manual toggle).
     One instance per satellite.
+
+    ### Recent changes
+
+    - **v1.2:** Each satellite keeps its own saved pipeline, also across restarts
+      (two satellites overwrote each other's entry)
+
+    - **v1.1:** Empty fallback pipeline = the house-wide fallback assistant (was "Davis");
+      a notification says so when no assistant matches
+
+    - **v1:** Initial version
   domain: automation
   author: madalone
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/budget_fallback.yaml
@@ -76,9 +87,11 @@ blueprint:
         fallback_pipeline:
           name: Fallback Pipeline Name
           description: >-
-            Pipeline to switch to when budget is exhausted.
+            Assistant (pipeline) to switch to when the budget is exhausted.
             Must match an option in the satellite's pipeline selector.
-          default: "Davis"
+            Empty = the house-wide fallback assistant, set in the
+            Dispatcher Profile blueprint.
+          default: ""
           selector:
             text:
 
@@ -135,7 +148,7 @@ blueprint:
 
         saved_pipelines_entity:
           name: Saved pipelines sensor
-          description: "Sensor storing saved pipeline JSON for restore (via bridge service)."
+          description: "Sensor that stores each satellite's saved pipeline as an attribute (via bridge service)."
           default: sensor.ai_budget_saved_pipelines
           selector:
             entity:
@@ -188,12 +201,39 @@ actions:
         variables:
           current_pipeline: "{{ states(pipeline_select) }}"
           available_options: "{{ state_attr(pipeline_select, 'options') or [] }}"
+      # No name set here: use the house-wide one. The fallback flag is on now,
+      # so the dispatcher returns exactly that assistant.
+      - alias: "Look up the house-wide fallback assistant"
+        if:
+          - condition: template
+            value_template: "{{ fallback_pipeline | default('', true) | trim == '' }}"
+        then:
+          - action: pyscript.agent_dispatch
+            continue_on_error: true
+            response_variable: _fallback
+            data: {}
+          - variables:
+              fallback_pipeline: "{{ (_fallback | default({}, true)).get('pipeline_name', '') }}"
       - alias: "Set target option"
         variables:
           target_option: >-
             {% for opt in available_options %}
-              {% if opt | lower == fallback_pipeline | lower %}{{ opt }}{% endif %}
+              {% if opt | lower == fallback_pipeline | trim | lower %}{{ opt }}{% endif %}
             {% endfor %}
+      - alias: "No matching assistant — say so instead of doing nothing"
+        if:
+          - condition: template
+            value_template: "{{ target_option | trim == '' }}"
+        then:
+          - action: persistent_notification.create
+            data:
+              title: "Budget fallback: assistant not found"
+              message: >-
+                {{ pipeline_select }} stays on {{ current_pipeline }}, which may
+                still use paid AI. It has no assistant named
+                "{{ fallback_pipeline }}". Check the fallback assistant in the
+                Dispatcher or in this automation.
+              notification_id: "ai_budget_fallback_{{ pipeline_select | slugify }}"
 
       # 2. Only switch if target exists and differs from current
       - alias: "2. Only switch if target exists and differs from current"
@@ -203,22 +243,15 @@ actions:
               {{ target_option | trim != ''
                  and current_pipeline | lower != target_option | trim | lower }}
         then:
-          # 3. Save current pipeline to shared JSON helper
-          - alias: "Set updated json"
-            variables:
-              updated_json: >-
-                {% set saved = states(_saved_pipelines) | from_json(default={}) %}
-                {% set ns = namespace(result={}) %}
-                {% for k, v in saved.items() %}
-                  {% set ns.result = dict(ns.result, **{k: v}) %}
-                {% endfor %}
-                {% set ns.result = dict(ns.result, **{pipeline_select: current_pipeline}) %}
-                {{ ns.result | to_json }}
-          - alias: "Save current pipeline to shared JSON sensor"
+          # 3. Save current pipeline. All satellites switch at the same moment, so
+          #    each writes only its own attribute and the service merges it.
+          #    Never read, change and write back a shared list here.
+          - alias: "Save current pipeline as this satellite's attribute"
             action: pyscript.set_sensor_value
             data:
               entity_id: !input saved_pipelines_entity
-              value: "{{ updated_json }}"
+              value: "active"
+              attrs_json: "{{ {pipeline_select: current_pipeline} | to_json }}"
               icon: "mdi:content-save"
               friendly_name: "AI Budget Saved Pipelines"
 
@@ -255,13 +288,19 @@ actions:
       - condition: template
         value_template: "{{ trigger.id == 'fallback_off' }}"
     then:
-      # 1. Read saved pipelines JSON
-      - alias: "Set saved dict"
-        variables:
-          saved_dict: "{{ states(_saved_pipelines) | from_json(default={}) }}"
+      - alias: "Clear the not-found notification"
+        action: persistent_notification.dismiss
+        data:
+          notification_id: "ai_budget_fallback_{{ pipeline_select | slugify }}"
+      # 1. Read this satellite's saved pipeline. The fallback can end while HA is
+      #    still starting, before the sensor has been restored.
+      - alias: "Wait for the saved pipelines sensor"
+        wait_template: "{{ has_value(_saved_pipelines) }}"
+        timeout: "00:02:00"
+        continue_on_timeout: true
       - alias: "Set restore to"
         variables:
-          restore_to: "{{ saved_dict.get(pipeline_select, '') }}"
+          restore_to: "{{ state_attr(_saved_pipelines, pipeline_select) | default('', true) }}"
 
       # 2. Restore if we have a saved value
       - alias: "2. Restore if we have a saved value"
@@ -276,22 +315,12 @@ actions:
             data:
               option: "{{ restore_to }}"
 
-          # 3. Remove our entry from the shared JSON
-          - alias: "Set cleaned json"
-            variables:
-              cleaned_json: >-
-                {% set saved = saved_dict %}
-                {% set ns = namespace(result={}) %}
-                {% for k, v in saved.items() %}
-                  {% if k != pipeline_select %}
-                    {% set ns.result = dict(ns.result, **{k: v}) %}
-                  {% endif %}
-                {% endfor %}
-                {{ ns.result | to_json }}
-          - alias: "Remove restored entry from saved pipelines JSON"
+          # 3. Clear this satellite's attribute
+          - alias: "Clear this satellite's saved pipeline"
             action: pyscript.set_sensor_value
             data:
               entity_id: !input saved_pipelines_entity
-              value: "{{ cleaned_json }}"
+              value: "idle"
+              attrs_json: "{{ {pipeline_select: ''} | to_json }}"
               icon: "mdi:content-save"
               friendly_name: "AI Budget Saved Pipelines"

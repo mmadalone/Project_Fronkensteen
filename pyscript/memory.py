@@ -4609,9 +4609,14 @@ async def memory_embed_batch(
     # Clear reindex flag after batch completes
     if reindex:
         try:
-            await service.call(  # noqa: F821
-                "input_boolean", "turn_off",
-                entity_id="sensor.ai_embedding_reindex_needed",
+            # A sensor since 2026-03-29: input_boolean.turn_off did nothing here,
+            # so a requested rebuild ran again every night (AP-99).
+            state.set(  # noqa: F821
+                "sensor.ai_embedding_reindex_needed", "off",
+                new_attributes={
+                    "icon": "mdi:database-refresh",
+                    "friendly_name": "AI Embedding Reindex Needed",
+                },
             )
         except Exception:
             pass

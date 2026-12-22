@@ -66,7 +66,7 @@ END
 - Home Assistant **2024.10.0** or newer
 - Music Assistant integration (for audiobook playback)
 - TTS entity (Piper, ElevenLabs, HA Cloud, etc.)
-- Duck guard system (optional: `input_boolean.ai_ducking_flag`, `input_boolean.ai_duck_guard_enabled`)
+- Duck guard system (optional: `sensor.ai_ducking_flag`, `input_boolean.ai_duck_guard_enabled`)
 
 ## Installation
 
@@ -134,7 +134,7 @@ END
 
 | Input | Default | Description |
 |---|---|---|
-| `ducking_flag` | `input_boolean.ai_ducking_flag` | Boolean indicating audio ducking is active |
+| `ducking_flag` | `sensor.ai_ducking_flag` | Boolean indicating audio ducking is active |
 | `duck_guard_enabled` | `input_boolean.ai_duck_guard_enabled` | Boolean that enables the duck guard system |
 
 </details>

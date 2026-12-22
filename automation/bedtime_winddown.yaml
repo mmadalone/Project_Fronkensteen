@@ -14,6 +14,8 @@ blueprint:
 
     ### Recent changes
 
+    - **v1.2:** Fix TTS steps that stopped the run (missing response_variable)
+
     - **v1.1:** PVR channel sensor defaults to blank (was a household ID)
 
     - **v1:** Initial version — 4 scenarios, escalation, budget gate, memory'
@@ -1463,6 +1465,7 @@ actions:
                 {% endif %}
 
           - action: pyscript.tts_queue_speak
+            response_variable: _tts_result
             data:
               text: "{{ auto_speech }}"
               voice: "{{ resolved_voice }}"
@@ -1632,6 +1635,7 @@ actions:
                 value_template: "{{ tts_speaker not in ['', none] }}"
             then:
               - action: pyscript.tts_queue_speak
+                response_variable: _tts_result
                 data:
                   text: "{{ fallback_offer_text }}"
                   voice: "{{ resolved_voice }}"

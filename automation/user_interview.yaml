@@ -23,6 +23,15 @@ blueprint:
     mode (hot context injection), runs a continuous conversation loop so
     the agent keeps asking questions, and auto-deactivates after timeout.
     Includes budget gate, privacy gate, and user resolution.
+
+
+    ### Recent changes
+
+    - **v1.2:** The startup step also runs on Home Assistant before 2026.8 (its trigger never fired there)
+    - **v1.1:** Fix the listening loop, which ended at once; say goodbye to
+      end the interview. The agent knows what you have answered before,
+      also for its first question (it read a helper that no longer exists)
+    - **v1:** Earlier changes are in the git history
   domain: automation
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/user_interview.yaml
   author: madalone
@@ -136,6 +145,17 @@ blueprint:
             Opening line spoken via the satellite pipeline TTS when the
             interview begins. Uses the satellite's configured voice.
           default: "Alright, time to get to know you. First question — what's your full name?"
+          selector:
+            text:
+              multiline: true
+
+        resume_message:
+          name: Start message when continuing
+          description: >
+            Spoken instead of the start message when your name is known
+            already, so the interview doesn't begin with a question you have
+            answered. Empty = always use the start message.
+          default: "Let's carry on with the interview. Ready for the next question?"
           selector:
             text:
               multiline: true
@@ -323,7 +343,9 @@ blueprint:
 
         continuous_conversation_entity:
           name: "Continuous conversation entity"
-          description: "Boolean controlling the continuous conversation loop."
+          description: >-
+            Sensor that keeps the conversation loop running while it is "on"
+            (sensor.ai_continuous_conversation_active). Must be a sensor.
           default: sensor.ai_continuous_conversation_active
           selector:
             entity:
@@ -346,11 +368,16 @@ blueprint:
 
         interview_progress_entity:
           name: "Interview progress entity"
-          description: "input_text storing interview progress JSON."
-          default: input_text.ai_interview_progress
+          description: >-
+            Where the answered topics are kept: the sensor of user_interview.py
+            (JSON in its attribute progress_json), or an input_text holding
+            that JSON.
+          default: sensor.ai_interview_progress
           selector:
             entity:
-              domain: input_text
+              domain:
+                - sensor
+                - input_text
 
     # ===========================================================================
     # ④ Privacy
@@ -492,6 +519,7 @@ variables:
   v_satellite: !input satellite
   v_speaker: !input speaker
   v_start_message: !input start_message
+  v_resume_message: !input resume_message
   v_silence_url: !input silence_media_url
   v_tts_voice: !input tts_voice
   bypass_ducking: !input bypass_ducking
@@ -534,11 +562,11 @@ triggers:
     entity_id: !input interview_toggle
     to: "off"
 
-  # ── HA restart — auto-import interview files (fires after all
-  # integrations finish setup so pyscript services are registered) ──
+  # ── HA restart — auto-import interview files (fires once HA has
+  # started, on every version: AP-105) ──
   - id: ha_start
-    trigger: event
-    event_type: homeassistant_started
+    trigger: homeassistant
+    event: start
 
 conditions:
   - condition: template
@@ -552,9 +580,10 @@ actions:
         value_template: "{{ trigger.id == 'stop' }}"
     then:
       - alias: "Deactivate continuous conversation on stop"
-        action: input_boolean.turn_off
-        target:
+        action: pyscript.set_sensor_value
+        data:
           entity_id: !input continuous_conversation_entity
+          value: "off"
         continue_on_error: true
       - alias: "Restore suppressed toggles"
         if:
@@ -698,6 +727,63 @@ actions:
     response_variable: preseed_result
     continue_on_error: true
 
+  # 0c. What the agent has to know: used for the first question too, and
+  #     worked out again before every next one (4G).
+  - alias: "0c · Interview context: style, topics, answers so far"
+    variables: &interview_context
+      # Topics answered so far, e.g. ['identity (all)', 'work.hours']. The data
+      # is JSON in an attribute of the progress sensor (user_interview.py); an
+      # input_text that holds the JSON itself still works.
+      answered: >-
+        {% set raw = state_attr(_interview_progress, 'progress_json')
+                     or states(_interview_progress) | default('', true) %}
+        {% set all = raw | from_json(default={}) if (raw | string | trim).startswith('{') and raw is string
+                     else (raw if raw is mapping else {}) %}
+        {% set mine = all.get(resolved_user | lower | trim, {}) %}
+        {% set ns = namespace(done=[]) %}
+        {% for cat, keys in mine.items() %}
+          {% if keys == '*' %}
+            {% set ns.done = ns.done + [cat ~ ' (all)'] %}
+          {% elif keys is iterable and keys is not string %}
+            {% for k in keys %}
+              {% set ns.done = ns.done + [cat ~ '.' ~ k] %}
+            {% endfor %}
+          {% endif %}
+        {% endfor %}
+        {{ ns.done }}
+      interview_esp: >-
+        {{ v_interview_system_prompt }}
+        {{ v_interviewer_context | replace('{user}', resolved_user) | replace('{language}', v_interview_language) }}
+        {% set styles = {'casual':'Keep a casual, friendly, conversational tone.','formal':'Use a professional, respectful tone. Be precise and courteous.','playful':'Be playful, witty, and engaging. Make the interview fun.','brief':'Be concise. One short question per topic, move on quickly.'} %}
+        {{ styles[v_interview_style] if v_interview_style in styles else '' }}
+        {% set depths = {'surface':'Accept the first answer and move on. Do not probe for details.','standard':'Ask one follow-up if the answer is vague, then move on.','deep':'Probe for specifics. Ask clarifying follow-ups before moving on.'} %}
+        {{ depths[v_question_depth] if v_question_depth in depths else '' }}
+        {% set ns_cats = namespace(list=[]) %}
+        {% for c in v_interview_categories.split(',') %}
+          {% if c | trim != '' %}{% set ns_cats.list = ns_cats.list + [c | trim] %}{% endif %}
+        {% endfor %}
+        {% if ns_cats.list | length > 0 %}
+        Focus ONLY on these categories: {{ ns_cats.list | join(', ') }}.
+        {% endif %}
+        {% if v_custom_topics | trim != '' %}
+        Also cover these additional topics:
+        {{ v_custom_topics }}
+        {% endif %}
+        {% if answered | length > 0 %}
+          {{ v_progress_prompt_template | replace('{done_list}', answered | join(', ')) }}
+        {% else %}
+          {{ v_empty_progress_prompt }}
+        {% endif %}
+
+  - alias: "0d · Opening line"
+    variables:
+      # The start message asks for the name. Known already? Then just carry on.
+      opening_line: >-
+        {{ v_resume_message
+           if v_resume_message | trim | length > 0 and v_start_message | trim | length > 0
+              and ('identity (all)' in answered or 'identity.name' in answered)
+           else v_start_message }}
+
   # 1a. Resolve voice via dispatcher (fall back to user-provided entity)
   - variables:
       _dispatch: {}
@@ -733,7 +819,7 @@ actions:
     if:
       - condition: template
         value_template: >-
-          {{ v_start_message | length > 0
+          {{ opening_line | length > 0
              and _voice not in ['', 'none', 'unknown', 'unavailable'] }}
     then:
       - alias: "Speak opening interview question via TTS queue"
@@ -741,12 +827,13 @@ actions:
         continue_on_error: true
         response_variable: _tts_result
         data:
-          text: "{{ v_start_message }}"
+          text: "{{ opening_line }}"
           voice: "{{ _voice }}"
           voice_id: "{{ _voice_id }}"
           target_mode: explicit
           target: "{{ speaker_entity }}"
           priority: 1
+          max_age_minutes: 2  # held during a phone call: useless once the moment has passed
           duck: "{{ not bypass_ducking }}"
           # Echoed back on tts_queue_item_completed so the wait below matches
           # THIS utterance rather than any queue activity.
@@ -792,13 +879,17 @@ actions:
     data:
       start_media_id: "{{ v_silence_url }}"
       preannounce: false
+      extra_system_prompt: "{{ interview_esp }}"
     continue_on_error: true
 
   # 2. Activate continuous conversation signal
   - alias: "2 · Activate continuous flag"
-    action: input_boolean.turn_on
-    target:
+    action: pyscript.set_sensor_value
+    data:
       entity_id: !input continuous_conversation_entity
+      value: "on"
+      # A goodbye said to another satellite doesn't end this session.
+      attrs_json: "{{ {'satellite': satellite_entity, 'ended_by': ''} | to_json }}"
     continue_on_error: true
 
   # 3. Loop variables (separate step — can't combine with repeat)
@@ -830,33 +921,28 @@ actions:
           continue_on_timeout: true
 
         # A. Wait for conversation turn to finish (satellite returns to idle)
+        # 2 minutes: a whole turn, with a long answer (one measured 69.8 s).
         - alias: "A · Wait for conversation turn to finish (satellite → idle)"
           wait_template: "{{ is_state(satellite_entity, 'idle') }}"
-          timeout: "00:01:00"
+          timeout: "00:02:00"
           continue_on_timeout: true
 
-        # B. No-speech detection
-        - alias: "B · Detect no-speech (short session = user didn't talk, 3 strikes = exit)"
+        # B. Did anybody speak? Yes when the agent answered since the mic opened
+        #    (conversation_sensor.py updates that sensor on every answer). The old
+        #    test, "shorter than 12 s", ended a session after three short normal
+        #    exchanges and took a long silence for speech (AP-99, 2026-12-20).
+        - alias: "B · No-speech detection (3 strikes = exit)"
           variables:
             session_duration: >-
               {% set dur = as_timestamp(now()) - (mic_open_time | float(as_timestamp(now()))) %}
               {{ dur }}
             no_speech_count: >-
-              {% set dur = as_timestamp(now()) - (mic_open_time | float(as_timestamp(now()))) %}
-              {% if dur < 12 %}
-                {{ no_speech_count | int(0) + 1 }}
-              {% else %}
+              {% set last = states.sensor.ai_last_conversation_response %}
+              {% if last and as_timestamp(last.last_updated) > mic_open_time | float(0) %}
                 0
+              {% else %}
+                {{ no_speech_count | int(0) + 1 }}
               {% endif %}
-
-        # C. Combined exit check (includes budget)
-        - condition: template
-          value_template: >-
-            {{ as_timestamp(now()) < loop_deadline | float
-               and no_speech_count | int(0) < 3
-               and is_state(v_toggle, 'on')
-               and states(_continuous_conv) != 'off'
-               and (states('sensor.ai_llm_budget_remaining_pct') | float(100)) >= (v_budget_floor | float(30)) }}
 
         # D. Echo guard — let TTS audio start downloading
         - alias: "D · Echo guard — wait for TTS audio to start downloading"
@@ -868,8 +954,17 @@ actions:
           wait_template: >-
             {{ states(speaker_entity) in ['idle', 'off', 'unavailable',
                'paused', 'unknown'] }}
-          timeout: "00:00:15"
+          timeout: "00:00:45"
           continue_on_timeout: true
+
+        # C. Combined exit check (includes budget)
+        - condition: template
+          value_template: >-
+            {{ as_timestamp(now()) < loop_deadline | float
+               and no_speech_count | int(0) < 3
+               and is_state(v_toggle, 'on')
+               and states(_continuous_conv) != 'off'
+               and (states('sensor.ai_llm_budget_remaining_pct') | float(100)) >= (v_budget_floor | float(30)) }}
 
         # F. Record timestamp so we can detect no-speech in the next iteration
         - alias: "F · Record mic-open timestamp for no-speech detection"
@@ -878,64 +973,32 @@ actions:
 
         # G. Build progress context for next turn
         - alias: "G · Build extra_system_prompt with style, categories, and progress context"
-          variables:
-            interview_esp: >-
-              {{ v_interview_system_prompt }}
-              {{ v_interviewer_context | replace('{user}', resolved_user) | replace('{language}', v_interview_language) }}
-              {% set styles = {'casual':'Keep a casual, friendly, conversational tone.','formal':'Use a professional, respectful tone. Be precise and courteous.','playful':'Be playful, witty, and engaging. Make the interview fun.','brief':'Be concise. One short question per topic, move on quickly.'} %}
-              {{ styles[v_interview_style] if v_interview_style in styles else '' }}
-              {% set depths = {'surface':'Accept the first answer and move on. Do not probe for details.','standard':'Ask one follow-up if the answer is vague, then move on.','deep':'Probe for specifics. Ask clarifying follow-ups before moving on.'} %}
-              {{ depths[v_question_depth] if v_question_depth in depths else '' }}
-              {% set ns_cats = namespace(list=[]) %}
-              {% for c in v_interview_categories.split(',') %}
-                {% if c | trim != '' %}{% set ns_cats.list = ns_cats.list + [c | trim] %}{% endif %}
-              {% endfor %}
-              {% if ns_cats.list | length > 0 %}
-              Focus ONLY on these categories: {{ ns_cats.list | join(', ') }}.
-              {% endif %}
-              {% if v_custom_topics | trim != '' %}
-              Also cover these additional topics:
-              {{ v_custom_topics }}
-              {% endif %}
-              {% set raw = states(_interview_progress) | default('{}', true) %}
-              {% if raw not in ['unknown', 'unavailable', '', '{}'] %}
-                {% set progress = raw | from_json | default({}) %}
-                {% set user_progress = progress[resolved_user] if resolved_user in progress else {} %}
-                {% set ns = namespace(done=[]) %}
-                {% for cat, keys in user_progress.items() %}
-                  {% if keys == '*' %}
-                    {% set ns.done = ns.done + [cat ~ ' (all)'] %}
-                  {% elif keys is iterable and keys is not string %}
-                    {% for k in keys %}
-                      {% set ns.done = ns.done + [cat ~ '.' ~ k] %}
-                    {% endfor %}
-                  {% endif %}
-                {% endfor %}
-                {% if ns.done | length > 0 %}
-                  {{ v_progress_prompt_template | replace('{done_list}', ns.done | join(', ')) }}
-                {% else %}
-                  {{ v_empty_progress_prompt }}
-                {% endif %}
-              {% else %}
-                {{ v_empty_progress_prompt }}
-              {% endif %}
+          variables: *interview_context
 
-        # H. Reopen mic silently with progress context
-        - alias: "Reopen mic with interview progress context"
-          action: assist_satellite.start_conversation
-          target:
-            entity_id: !input satellite
-          data:
-            start_media_id: "{{ v_silence_url }}"
-            preannounce: false
-            extra_system_prompt: "{{ interview_esp }}"
-          continue_on_error: true
+        # H. Reopen the mic, unless it is open already: the satellite can do that
+        #    by itself after a question, and a second start would cut off the
+        #    answer. A precaution (seen in directly started conversations only).
+        - alias: "H · If the mic isn't open already"
+          if:
+            - condition: template
+              value_template: "{{ is_state(satellite_entity, 'idle') }}"
+          then:
+            - alias: "Reopen mic with interview progress context"
+              action: assist_satellite.start_conversation
+              target:
+                entity_id: !input satellite
+              data:
+                start_media_id: "{{ v_silence_url }}"
+                preannounce: false
+                extra_system_prompt: "{{ interview_esp }}"
+              continue_on_error: true
 
   # 5. Cleanup: deactivate continuous conversation
   - alias: "5 · Deactivate continuous flag"
-    action: input_boolean.turn_off
-    target:
+    action: pyscript.set_sensor_value
+    data:
       entity_id: !input continuous_conversation_entity
+      value: "off"
     continue_on_error: true
 
   # 6. Auto-deactivate interview mode if still on

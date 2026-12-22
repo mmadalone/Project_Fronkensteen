@@ -30,6 +30,8 @@ blueprint:
 
     ### Recent changes
 
+    - **v5.4.16:** Fix TTS steps that stopped the run (missing response_variable)
+
     - **v5.4.15:** PVR channel sensor defaults to blank (was a household ID)
 
     - **v5.4.14:** Audit fix — added `| int(5)` guard to all 7 bare
@@ -1225,7 +1227,7 @@ variables:
   _pfx: !input safety_prefix
   run_tag: "{{ this.entity_id }}"
   # --- Blueprint version ---
-  blueprint_version: "5.4.14"
+  blueprint_version: "5.4.16"
 
   # --- Prompt inputs (no-dep prompts only; countdown prompts moved after deps) ---
   v_media_prompt_curated: !input media_prompt_curated
@@ -1771,6 +1773,7 @@ actions:
     default:
       - alias: "TTS — bedtime announcement"
         action: pyscript.tts_queue_speak
+        response_variable: _tts_result
         data:
           text: "{{ bedtime_message }}"
           voice: "{{ dispatch_voice }}"
@@ -1924,6 +1927,7 @@ actions:
                               {{ (bedtime_music | default({})).get('file_path', '') | length > 0 }}
                         sequence:
                           - action: pyscript.tts_queue_speak
+                            response_variable: _tts_result
                             data:
                               media_file: "{{ bedtime_music.file_path }}"
                               target: "{{ speaker_entity | default('') }}"
@@ -2074,6 +2078,7 @@ actions:
                         sequence:
                           - alias: "TTS — preset settling-in message"
                             action: pyscript.tts_queue_speak
+                            response_variable: _tts_result
                             data:
                               text: "{{ settling_message }}"
                               voice: "{{ dispatch_voice }}"
@@ -2229,6 +2234,7 @@ actions:
 
                   - alias: "TTS — preset goodnight"
                     action: pyscript.tts_queue_speak
+                    response_variable: _tts_result
                     data:
                       text: "{{ gn_context_message }}"
                       voice: "{{ dispatch_voice }}"
@@ -2669,6 +2675,7 @@ actions:
                                 sequence:
                                   - alias: "TTS — conversational settling-in message"
                                     action: pyscript.tts_queue_speak
+                                    response_variable: _tts_result
                                     data:
                                       text: "{{ settling_message }}"
                                       voice: "{{ dispatch_voice }}"
@@ -2737,6 +2744,7 @@ actions:
 
       - alias: "TTS — conversational goodnight"
         action: pyscript.tts_queue_speak
+        response_variable: _tts_result
         data:
           text: "{{ goodnight_message }}"
           voice: "{{ dispatch_voice }}"
@@ -2899,6 +2907,7 @@ actions:
 
               - alias: "TTS — conversational final goodnight"
                 action: pyscript.tts_queue_speak
+                response_variable: _tts_result
                 data:
                   text: "{{ gn_context_message_conv }}"
                   voice: "{{ dispatch_voice }}"

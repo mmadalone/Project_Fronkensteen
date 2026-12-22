@@ -29,7 +29,7 @@ Core identity layer of the Voice Context Architecture. Computes per-person confi
 
 ## Dependencies
 
-- **Device trackers:** `device_tracker.oppo_a60` (Miquel WiFi), `device_tracker.redmi_note_14` (Jessica WiFi), `device_tracker.madoppo` (Miquel GPS)
+- **Device trackers:** the ones attached to each person (**Settings -> People -> the person -> Track devices**). A tracker with `source_type: router` counts as WiFi, one with `source_type: gps` as GPS. Attach the router's tracker of a new phone there and nothing else needs to change; a phone that uses a different MAC address per WiFi band has one tracker per band, attach both
 - **Hardware:** Aqara FP2 presence sensors, GL.iNet router (WiFi MAC tracking)
 - **Zones:** `sensor.ai_zone_map` — the `fp2_zones` map from `entity_config.yaml`, published by `state_bridge.py`. Every zone except `main_room` counts in the occupied-zone checks.
 - **Integration:** HA Companion App (GPS for Miquel)
@@ -49,5 +49,5 @@ Core identity layer of the Voice Context Architecture. Computes per-person confi
 - WiFi staleness handles the common case where Jessica's phone stays on WiFi after she leaves (router slow to deregister). If WiFi says home but no FP2 zone detects a body for N minutes, the WiFi signal (default 30 pts) is zeroed.
 - Guest mode is a hard override: all confidence scores forced to 0, no exceptions.
 - The occupancy mode sensor incorporates WiFi staleness for Jessica -- if her WiFi is stale, she's treated as not home for occupancy purposes.
-- Deployed: 2026-03-01. Updated: 2026-03-06 (WiFi staleness for Jessica).
+- Deployed: 2026-03-01. Updated: 2026-03-06 (WiFi staleness for Jessica), 2026-12-22 (phones from the persons' device trackers instead of fixed names).
 - The WiFi-stale condition for the second household member is only judged while presence works: at least one zone is configured in `fp2_zones` and `binary_sensor.ai_presence_degraded` is not on (see `ai_presence_fallback-readme.md`). Without this, dead presence sensors made a home phone look "stale" and dropped that person from `sensor.occupancy_mode`.

@@ -1,0 +1,434 @@
+blueprint:
+  name: "Device Power On (v1.0.1)"
+  author: madalone
+  description: >-
+    # Device Power On
+
+    Starts a switched-off device that powers up by itself when its power
+    returns (e.g. a computer set to "start after a power failure"), by
+    cutting its smart plug and switching it back on.
+
+    After a clean shutdown a computer draws almost nothing, so its power
+    supply can keep standby power for a long time after the plug goes off.
+    A short cut is then not seen as a power failure and it stays off. So
+    the plug stays off for a while (60 s by default), and a second, longer
+    try follows if the device has not started.
+
+    Does nothing if the device is already running, or if the plug or its
+    power reading is unavailable (it never cuts the power of a device it
+    can't see). Made for the UPS Power Cut blueprint. Returns `started`
+    (true/false) and `detail`.
+
+    To restart a device that is running or frozen, use Device Power Cycle.
+
+    ### Recent changes
+
+    - **v1.0.1:** Without a power reading (unavailable, unknown or not a
+      number) it no longer cuts the plug: it stops and returns "the power reading is
+      unavailable". Before, a missing reading counted as 0 W, so the plug
+      of a running device could be cut.
+
+    - **v1.0.0:** Initial release.
+
+  domain: script
+  source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/script/device_power_on.yaml
+  homeassistant:
+    min_version: "2024.10.0"
+
+  input:
+    # ===========================================================================
+    # ① DEVICE
+    # ===========================================================================
+    device:
+      name: "① Device"
+      icon: mdi:power
+      collapsed: false
+      input:
+        target_switch:
+          name: "Smart plug"
+          description: "The switch the device is plugged into."
+          selector:
+            entity:
+              domain: switch
+
+        power_sensor:
+          name: "Power sensor"
+          description: "The plug's power reading in W. Shows whether the device is running."
+          selector:
+            entity:
+              domain: sensor
+
+        on_power:
+          name: "Running from"
+          description: "At or above this the device counts as running."
+          default: 4
+          selector:
+            number:
+              min: 0.5
+              max: 500
+              step: 0.5
+              unit_of_measurement: "W"
+
+        device_name:
+          name: "Device name"
+          description: "Used in notifications, e.g. file server."
+          default: "device"
+          selector:
+            text:
+
+    # ===========================================================================
+    # ② TRIES
+    # ===========================================================================
+    tries:
+      name: "② Tries"
+      icon: mdi:timer-cog
+      collapsed: true
+      description: >-
+        How long the plug stays off, and how long to wait for the device to
+        start afterwards.
+      input:
+        first_off:
+          name: "First try: plug off for"
+          default: 60
+          selector:
+            number:
+              min: 5
+              max: 900
+              step: 5
+              unit_of_measurement: "s"
+
+        second_off:
+          name: "Second try: plug off for"
+          description: "Only if the first try did not start it. 0 = no second try."
+          default: 180
+          selector:
+            number:
+              min: 0
+              max: 1800
+              step: 5
+              unit_of_measurement: "s"
+
+        start_wait:
+          name: "Wait for it to start"
+          description: "After each try, how long to wait for the power to rise."
+          default: 120
+          selector:
+            number:
+              min: 10
+              max: 900
+              step: 5
+              unit_of_measurement: "s"
+
+        on_attempts:
+          name: "Switch-on attempts"
+          description: "Tries again until the plug reports on."
+          default: 5
+          selector:
+            number:
+              min: 1
+              max: 20
+              step: 1
+
+        on_retry_delay:
+          name: "Between switch-on attempts"
+          default: 15
+          selector:
+            number:
+              min: 1
+              max: 60
+              step: 1
+              unit_of_measurement: "s"
+
+    # ===========================================================================
+    # ③ ANNOUNCEMENTS
+    # ===========================================================================
+    announcements:
+      name: "③ Announcements"
+      icon: mdi:account-voice
+      collapsed: true
+      description: >-
+        Spoken messages through an announcement script (made from the Agent
+        Announce blueprint). With a prompt, the LLM writes the line and the text
+        is the fallback. An empty text is not spoken.
+      input:
+        announce_script:
+          name: "Announcement script"
+          description: "Empty = no spoken messages."
+          default: ""
+          selector:
+            entity:
+              domain: script
+
+        start_text:
+          name: "Before cutting the power"
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+        start_prompt:
+          name: "Before cutting the power: prompt"
+          description: "Empty = no LLM."
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+        started_text:
+          name: "It started"
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+        started_prompt:
+          name: "It started: prompt"
+          description: "Empty = no LLM."
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+        failed_text:
+          name: "It did not start"
+          default: "The device did not start. It needs its power button."
+          selector:
+            text:
+              multiline: true
+
+        failed_prompt:
+          name: "It did not start: prompt"
+          description: "Empty = no LLM. Best left empty: this message has to be clear."
+          default: ""
+          selector:
+            text:
+              multiline: true
+
+    # ===========================================================================
+    # ④ NOTIFICATIONS
+    # ===========================================================================
+    notifications:
+      name: "④ Notifications"
+      icon: mdi:bell
+      collapsed: true
+      description: >-
+        Only when the device does not start. The texts can use {name}.
+      input:
+        persistent:
+          name: "Persistent notification"
+          default: true
+          selector:
+            boolean:
+
+        notify_service:
+          name: "Mobile notification service"
+          description: "E.g. notify.mobile_app_phone. Empty = none."
+          default: ""
+          selector:
+            text:
+
+        notify_title:
+          name: "Title"
+          default: "Power on failed: {name}"
+          selector:
+            text:
+
+        note_failed:
+          name: "Message"
+          description: "{name}, {tries} = how long the plug was off, e.g. 60 and then 180 seconds."
+          default: "The {name} did not start after its plug was switched off for {tries}. It needs its power button."
+          selector:
+            text:
+              multiline: true
+
+mode: single
+max_exceeded: silent
+
+fields:
+  automatic:
+    name: Automatic
+    description: "On: the announcement script respects its quiet hours."
+    default: false
+    selector:
+      boolean: {}
+
+variables:
+  v_switch: !input target_switch
+  v_power: !input power_sensor
+  v_on_power: !input on_power
+  v_name: !input device_name
+  v_first: !input first_off
+  v_second: !input second_off
+  v_start_wait: !input start_wait
+  v_attempts: !input on_attempts
+  v_retry_delay: !input on_retry_delay
+  v_say: !input announce_script
+  v_start_text: !input start_text
+  v_start_prompt: !input start_prompt
+  v_started_text: !input started_text
+  v_started_prompt: !input started_prompt
+  v_failed_text: !input failed_text
+  v_failed_prompt: !input failed_prompt
+  v_persistent: !input persistent
+  v_notify: !input notify_service
+  v_title: !input notify_title
+  v_note_failed: !input note_failed
+  v_automatic: "{{ automatic | default(false) | bool(false) }}"
+  v_tries: >-
+    {{ [v_first | int(60)] + ([v_second | int(0)] if v_second | int(0) > 0 else []) }}
+
+sequence:
+  - alias: "Is the plug reachable?"
+    if:
+      - condition: template
+        value_template: "{{ not has_value(v_switch) }}"
+    then:
+      - variables:
+          result: {started: false, detail: "the plug is unavailable"}
+      - stop: "The plug is unavailable"
+        response_variable: result
+
+  # Without a reading (unavailable, unknown, not a number) the device may be
+  # running: never cut its power blind.
+  - alias: "Is there a power reading?"
+    if:
+      - condition: template
+        value_template: "{{ not is_number(states(v_power)) }}"
+    then:
+      - variables:
+          result: {started: false, detail: "the power reading is unavailable"}
+      - stop: "The power reading is unavailable"
+        response_variable: result
+
+  - alias: "Already running?"
+    if:
+      - condition: template
+        value_template: "{{ states(v_power) | float(0) >= v_on_power | float(4) }}"
+    then:
+      - variables:
+          result: {started: true, detail: "it was already running"}
+      - stop: "Already running"
+        response_variable: result
+
+  - if:
+      - condition: template
+        value_template: "{{ v_say != '' and v_start_text | trim != '' }}"
+    then:
+      - action: script.turn_on
+        continue_on_error: true
+        target:
+          entity_id: "{{ v_say }}"
+        data:
+          variables:
+            message: "{{ v_start_text }}"
+            prompt: "{{ v_start_prompt }}"
+            automatic: "{{ v_automatic }}"
+
+  - alias: "Cut the power, switch it on, wait for it to start"
+    repeat:
+      for_each: "{{ v_tries }}"
+      sequence:
+        - if:
+            - condition: template
+              value_template: >-
+                {{ is_number(states(v_power)) and states(v_power) | float(0) < v_on_power | float(4) }}
+          then:
+            - action: switch.turn_off
+              continue_on_error: true
+              target:
+                entity_id: "{{ v_switch }}"
+            - delay:
+                seconds: "{{ repeat.item | int(60) }}"
+            - repeat:
+                sequence:
+                  - action: switch.turn_on
+                    continue_on_error: true
+                    target:
+                      entity_id: "{{ v_switch }}"
+                  - wait_template: "{{ is_state(v_switch, 'on') }}"
+                    timeout:
+                      seconds: "{{ v_retry_delay | int(15) }}"
+                    continue_on_timeout: true
+                until:
+                  - condition: template
+                    value_template: "{{ is_state(v_switch, 'on') or repeat.index >= v_attempts | int(5) }}"
+            - alias: "Did it start?"
+              wait_template: "{{ states(v_power) | float(0) >= v_on_power | float(4) }}"
+              timeout:
+                seconds: "{{ v_start_wait | int(120) }}"
+              continue_on_timeout: true
+
+  - if:
+      - condition: template
+        value_template: "{{ states(v_power) | float(0) >= v_on_power | float(4) }}"
+    then:
+      - if:
+          - condition: template
+            value_template: "{{ v_say != '' and v_started_text | trim != '' }}"
+        then:
+          - action: script.turn_on
+            continue_on_error: true
+            target:
+              entity_id: "{{ v_say }}"
+            data:
+              variables:
+                message: "{{ v_started_text }}"
+                prompt: "{{ v_started_prompt }}"
+                automatic: "{{ v_automatic }}"
+      - variables:
+          result: {started: true, detail: "it started"}
+      - stop: "Started"
+        response_variable: result
+
+  # The reading went away during the tries: it may have started, so don't
+  # report a failure that may not be one.
+  - if:
+      - condition: template
+        value_template: "{{ not is_number(states(v_power)) }}"
+    then:
+      - variables:
+          result: {started: false, detail: "the power reading is unavailable"}
+      - stop: "The power reading is unavailable"
+        response_variable: result
+
+  # Still off: this needs a person
+  - variables:
+      tries_text: >-
+        {{ v_tries | map('string') | join(' and then ') }} seconds
+      note: >-
+        {{ v_note_failed | replace('{name}', v_name) | replace('{tries}', tries_text) }}
+      title: "{{ v_title | replace('{name}', v_name) }}"
+  - if:
+      - condition: template
+        value_template: "{{ v_persistent }}"
+    then:
+      - action: persistent_notification.create
+        data:
+          title: "{{ title }}"
+          message: "{{ now().strftime('%H:%M') }}: {{ note }}"
+  - if:
+      - condition: template
+        value_template: "{{ v_notify | trim != '' }}"
+    then:
+      - action: "{{ v_notify | trim }}"
+        continue_on_error: true
+        data:
+          title: "{{ title }}"
+          message: "{{ note }}"
+  - if:
+      - condition: template
+        value_template: "{{ v_say != '' and v_failed_text | trim != '' }}"
+    then:
+      - action: script.turn_on
+        continue_on_error: true
+        target:
+          entity_id: "{{ v_say }}"
+        data:
+          variables:
+            message: "{{ v_failed_text }}"
+            prompt: "{{ v_failed_prompt }}"
+            automatic: "{{ v_automatic }}"
+  - variables:
+      result: {started: false, detail: "it did not start"}
+  - stop: "Did not start"
+    response_variable: result

@@ -111,7 +111,7 @@ Applies learned light scene preferences when a zone becomes occupied. Works with
 | `circadian_toggle` | `""` | Kill switch of the circadian_lighting instance for this zone. Turned off while learned preference is active, restored after resume delay |
 | `focus_mode_entity` | `input_boolean.ai_focus_mode` | Focus mode entity |
 | `guest_mode_entity` | `input_boolean.ai_guest_mode` | Guest mode entity |
-| `bedtime_entity` | `input_boolean.ai_bedtime_active` | Bedtime entity |
+| `bedtime_entity` | `sensor.ai_bedtime_active` | Bedtime entity |
 | `bedtime_behavior` | `skip` | Bedtime behavior: `skip` (do not apply during bedtime), `dim_only` (apply brightness, ignore color) |
 
 </details>

@@ -42,8 +42,17 @@ blueprint:
     ducking and updates the duck manager snapshot after
     each volume sync.
 
+    ### Recent changes
+
+    - **v1.1 (2026-12):** Turning a speaker down to 0 no longer mutes the
+      others (that mute travelled back, and stayed when you turned the volume
+      up again). Turning a muted speaker up by hand ends the mute. The sync
+      recognises its own changes, so it no longer pulls the volume back while
+      you're still turning the dial. The volume that the duck manager sets for
+      speech no longer counts as yours.
+
   homeassistant:
-    min_version: 2024.10.0
+    min_version: 2025.7.0
 
   input:
     # ===========================================================================
@@ -217,11 +226,21 @@ blueprint:
               unit_of_measurement: s
               mode: slider
 
+        unmute_on_volume_up:
+          name: Turning the volume up ends a mute
+          description: >
+            When you turn a muted speaker up by hand (dial, app, voice), the
+            mute ends on that speaker and on the ones linked to it. A change
+            made by an automation or an announcement never ends a mute.
+          default: true
+          selector:
+            boolean: {}
+
         only_sync_when_playing:
           name: Only sync when a device is playing
           description: >
             If enabled, volume sync only occurs when at least one of the
-            two paired devices is actively playing. Prevents unexpected
+            linked devices is actively playing. Prevents unexpected
             volume changes when devices are idle.
           default: false
           selector:
@@ -313,6 +332,7 @@ variables:
   tolerance: !input volume_tolerance
   cooldown: !input sync_cooldown
   only_playing: !input only_sync_when_playing
+  unmute_on_raise: !input unmute_on_volume_up
   sync_mode: !input sync_mode
   mute_switches: !input esp_mute_switches
   boot_seconds: !input boot_protection_seconds
@@ -361,28 +381,37 @@ variables:
       {{ [te] if te != '' else [] }}
     {% endif %}
 
-  # Current volume levels for the source
+  # The ones that can be reached right now
+  live_targets: >
+    {% set ns = namespace(l=[]) %}
+    {% for e in all_targets if states(e) not in ['unavailable', 'unknown'] %}
+      {% set ns.l = ns.l + [e] %}
+    {% endfor %}
+    {{ ns.l }}
+
+  # Volume and mute of the speaker that changed
   source_vol: "{{ state_attr(source_entity, 'volume_level') | float(0) }}"
+  source_vol_known: "{{ state_attr(source_entity, 'volume_level') is not none }}"
+  source_muted: "{{ state_attr(source_entity, 'is_volume_muted') | default(false, true) | bool(false) }}"
 
-  # Current mute states
-  source_muted: "{{ state_attr(source_entity, 'is_volume_muted') | default(false) }}"
+  # Who did it? A change made by an automation or a script has a parent context.
+  by_hand: "{{ trigger.to_state.context.parent_id is none }}"
 
-  # Volume difference — in group mode, compare against first target
-  target_vol: >
-    {% if all_targets | length > 0 %}
-      {{ state_attr(all_targets[0], 'volume_level') | float(0) }}
-    {% else %}
-      {{ 0 }}
-    {% endif %}
+  # Our own change coming back from a linked speaker. While a run is following
+  # a speaker, everything the others report because of an automation is an echo.
+  # Taken for a user's change, it pulled the volume back to an older position
+  # (recorded 2026-12-20: dial at 20%, put back to 5%).
+  own_echo: "{{ (this.attributes.current | default(0) | int(0)) > 0 and not by_hand }}"
 
-  target_muted: >
-    {% if all_targets | length > 0 %}
-      {{ state_attr(all_targets[0], 'is_volume_muted') | default(false) }}
-    {% else %}
-      {{ false }}
-    {% endif %}
+  # Turned up by hand while muted
+  ends_mute: >-
+    {{ is_volume_trigger and by_hand and source_muted and unmute_on_raise
+       and trigger.from_state is not none
+       and trigger.from_state.attributes.volume_level is defined
+       and trigger.from_state.attributes.volume_level is not none
+       and source_vol > (trigger.from_state.attributes.volume_level | float(0)) + 0.001 }}
 
-  vol_diff: "{{ ((source_vol - target_vol) | abs * 100) | round(1) }}"
+  is_ducking: "{{ ducking_flag_entity | default('', true) != '' and is_state(ducking_flag_entity, 'on') }}"
 
   # Direction checks
   alexa_to_ma_allowed: "{{ direction in ['both', 'alexa_to_ma'] }}"
@@ -413,170 +442,211 @@ variables:
     {{ trigger.from_state.state | default('') in ['unavailable', 'unknown'] }}
 
 # =============================================================================
+# CONDITIONS
+# =============================================================================
+# Up here and not among the actions: in restart mode a run that is going to
+# stop anyway would still cancel the one that is following a speaker.
+conditions:
+  - alias: "Not our own change coming back"
+    condition: template
+    value_template: "{{ not own_echo }}"
+
+  - alias: "There is a linked speaker to sync to"
+    condition: template
+    value_template: "{{ live_targets | length > 0 }}"
+
+  - alias: "The speaker that changed is available and reports a volume"
+    condition: template
+    value_template: >-
+      {{ states(source_entity) not in ['unavailable', 'unknown'] and source_vol_known }}
+
+  # While speech lowers the music, the first action handles the change.
+  # Otherwise every gate below has to be open.
+  - alias: "Ducking, or all gates open"
+    condition: or
+    conditions:
+      - alias: "Ducking active"
+        condition: template
+        value_template: "{{ is_ducking }}"
+      - alias: "All gates open"
+        condition: and
+        conditions:
+          - alias: "Ducking grace period elapsed"
+            condition: template
+            value_template: >-
+              {{ ducking_flag_entity | default('', true) == ''
+                 or states[ducking_flag_entity] is none
+                 or (now() - states[ducking_flag_entity].last_changed).total_seconds()
+                    >= ducking_grace_seconds | float(3) }}
+
+          - alias: "Sync direction allowed"
+            condition: template
+            value_template: "{{ direction_allowed }}"
+
+          # Skip zero volume from a freshly booted device or one with its
+          # mute switch engaged (prevents phantom zeroing)
+          - alias: "Boot/mute protection — skip zero-volume"
+            condition: template
+            value_template: >-
+              {{ not (source_vol == 0
+                      and (source_mute_switch_on
+                           or (boot_seconds | int(0) > 0 and source_was_unavailable))) }}
+
+          - alias: "At least one device is playing (optional)"
+            condition: template
+            value_template: >-
+              {{ not only_playing
+                 or ([source_entity] + live_targets) | select('is_state', 'playing') | list | length > 0 }}
+
+# =============================================================================
 # ACTIONS
 # =============================================================================
 actions:
-  # 0) Bail if no valid targets
-  - condition: template
-    alias: "Valid target(s) found"
-    value_template: "{{ all_targets | length > 0 }}"
-
-  # 0a) Skip sync if source device is unavailable/unknown
-  - condition: template
-    alias: "Source device is available"
-    value_template: >-
-      {{ states(source_entity) | default('unavailable')
-         not in ['unavailable', 'unknown'] }}
-
-  # 1) Ducking gate — manual override or block entirely
-  - alias: "Ducking gate — override or block"
-    choose:
-      # Ducking is active
-      - alias: "Ducking active — handle override or block"
-        conditions:
-          - condition: template
-            value_template: >-
-              {{ states(ducking_flag_entity) | default('off') == 'on' }}
-        sequence:
-          # If manual override enabled, notify duck manager and stop
-          - alias: "Mark user adjustment if override enabled and volume differs from duck level"
-            if:
-              - condition: template
-                value_template: >-
-                  {{ duck_manual_override
-                     and (trigger.to_state.attributes.volume_level | float(-1))
-                        != (states('input_number.ai_tts_duck_volume') | float(0.1)) }}
-            then:
-              - action: pyscript.duck_manager_mark_user_adjusted
-                data:
-                  entity_id: "{{ source_entity }}"
-                continue_on_error: true
-                response_variable: _duck_mark
-          # Either way, stop — do not sync during ducking
-          - stop: "Ducking active — sync blocked"
-
-  # 1a) Ducking grace period — skip sync if ducking just ended
-  - condition: template
-    alias: "Ducking grace period elapsed"
-    value_template: >-
-      {{ (now() - states[ducking_flag_entity].last_changed).total_seconds()
-         >= ducking_grace_seconds | float(3) }}
-
-  # 2) Check direction is allowed
-  - condition: template
-    alias: "Sync direction allowed"
-    value_template: "{{ direction_allowed }}"
-
-  # 3) Boot + mute protection — skip zero-volume from freshly booted
-  #    or mute-switch-engaged device (prevents phantom zeroing)
-  - condition: template
-    alias: "Boot/mute protection — skip zero-volume"
-    value_template: >
-      {% if source_vol == 0 %}
-        {% if source_mute_switch_on %}
-          false
-        {% elif boot_seconds | int(0) > 0 and source_was_unavailable %}
-          false
-        {% else %}
-          true
-        {% endif %}
-      {% else %}
-        true
-      {% endif %}
-
-  # 5) Optional: only sync when playing
-  - condition: template
-    alias: "At least one device is playing (optional)"
-    value_template: >
-      {% if not only_playing %}
-        true
-      {% else %}
-        {{ states(source_entity) | default('off') == 'playing'
-           or (all_targets | length > 0
-               and states(all_targets[0]) | default('off') == 'playing') }}
-      {% endif %}
-
-  # 6) Branch: mute sync vs volume sync
-  - alias: "Route by trigger type — mute sync vs volume sync"
-    choose:
-      # === MUTE SYNC ===
-      - alias: "Mute trigger — sync mute state to all targets"
-        conditions:
-          - condition: template
-            value_template: "{{ is_mute_trigger }}"
-        sequence:
-          # Skip if mute states already match (check first target)
-          - condition: template
-            alias: "Mute states differ"
-            value_template: "{{ source_muted != target_muted }}"
-          - alias: "Sync mute state to target device(s)"
-            action: media_player.volume_mute
-            continue_on_error: true
-            target:
-              entity_id: "{{ all_targets }}"
-            data:
-              is_volume_muted: "{{ source_muted | default(false) | bool(false) }}"
-
-    # === VOLUME SYNC (default) ===
-    default:
-      # Skip if difference is within tolerance
+  # 1) Ducking active — report a manual change, never sync
+  - alias: "Ducking active — manual override or block"
+    if:
       - condition: template
-        alias: "Volume difference exceeds tolerance"
-        value_template: >
-          {{ vol_diff >= tolerance | float(3) }}
-
-      # Cooldown delay to absorb rapid changes
-      - alias: "Cooldown — absorb rapid volume changes"
-        delay:
-          seconds: "{{ cooldown | float(1) }}"
-
-      # Re-read source volume after cooldown
-      - alias: "Re-read source volume after cooldown"
-        variables:
-          fresh_source_vol: "{{ state_attr(source_entity, 'volume_level') | float(0) }}"
-
-      # Sync mute state — only when actually muting (vol=0).
-      # Skipped for unmute: volume_set implicitly unmutes, and
-      # back-to-back mute+volume_set calls cause Alexa cloud API
-      # to silently drop the volume_set.
-      - alias: "Sync mute state — only when muting"
+        value_template: "{{ is_ducking }}"
+    then:
+      # `detected`: the duck manager knows the volumes it set itself and ignores
+      # those. Its raised volume for speech used to count as the user's change,
+      # so a Voice PE stayed at that volume after every conversation.
+      - alias: "Report a volume change, if manual override is allowed"
         if:
           - condition: template
-            value_template: "{{ (fresh_source_vol | default(0) | float(0)) == 0 }}"
+            value_template: "{{ duck_manual_override and is_volume_trigger }}"
+        then:
+          - action: pyscript.duck_manager_mark_user_adjusted
+            data:
+              entity_id: "{{ source_entity }}"
+              detected: true
+            continue_on_error: true
+            response_variable: _duck_mark
+      - stop: "Ducking active — sync blocked"
+
+  # 2) Turned up by hand while muted: the sound comes back
+  - alias: "Turned up by hand — end the mute"
+    if:
+      - condition: template
+        value_template: "{{ ends_mute }}"
+    then:
+      - action: media_player.volume_mute
+        continue_on_error: true
+        target:
+          entity_id: "{{ source_entity }}"
+        data:
+          is_volume_muted: false
+  - variables:
+      source_muted: "{{ source_muted and not ends_mute }}"
+
+  # 3) Mute: at once, and only where it differs. Never because the volume is 0:
+  #    zero is silent already, and only an Echo unmutes by itself when its
+  #    volume goes up. Sonos, Music Assistant and ESPHome stay muted.
+  - alias: "Sync the mute state where it differs"
+    if:
+      - condition: template
+        value_template: "{{ is_mute_trigger or ends_mute or (by_hand and source_muted) }}"
+    then:
+      - variables:
+          mute_targets: >
+            {% set ns = namespace(l=[]) %}
+            {% for e in live_targets %}
+              {% set m = state_attr(e, 'is_volume_muted') %}
+              {% if m is not none and m | bool(false) != source_muted | bool(false) %}
+                {% set ns.l = ns.l + [e] %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.l }}
+      - alias: "Any linked speaker that differs?"
+        if:
+          - condition: template
+            value_template: "{{ mute_targets | length > 0 }}"
         then:
           - action: media_player.volume_mute
             continue_on_error: true
             target:
-              entity_id: "{{ all_targets }}"
+              entity_id: "{{ mute_targets }}"
             data:
-              is_volume_muted: true
+              is_volume_muted: "{{ source_muted | bool(false) }}"
 
-      # Sync volume level to all targets
-      - alias: "Sync volume level to target device(s)"
-        action: media_player.volume_set
-        continue_on_error: true
-        target:
-          entity_id: "{{ all_targets }}"
-        data:
-          volume_level: "{{ fresh_source_vol }}"
+  # 4) A muted speaker doesn't pass its volume on. An Echo can't really be
+  #    muted (it goes to 0), so setting its volume would make it audible.
+  - alias: "Muted — nothing more to do"
+    if:
+      - condition: template
+        value_template: "{{ source_muted | bool(false) }}"
+    then:
+      - stop: "Muted — the volume is synced when the mute ends"
 
-      # Duck guard — update snapshot for each target if ducking is active
-      - alias: "Update duck snapshot if active"
-        if:
-          - condition: template
-            value_template: >-
-              {{ is_state('input_boolean.ai_duck_guard_enabled', 'on')
-                 and is_state(ducking_flag_entity, 'on') }}
-        then:
-          - repeat:
-              for_each: "{{ all_targets }}"
-              sequence:
-                - action: pyscript.duck_manager_update_snapshot
-                  data:
-                    entity_id: "{{ repeat.item }}"
-                    volume_level: "{{ fresh_source_vol }}"
-                  continue_on_error: true
-                  response_variable: _duck_snap
+  # 5) Volume: wait for the dial to rest, pass the volume on, and keep
+  #    following this speaker until nothing has changed for 6 seconds. That
+  #    covers the 5 seconds in which HA still marks its changes as caused by
+  #    us (after step 2), and the slow reports of an Echo (3-5 s).
+  - variables:
+      lead_vol: "{{ source_vol }}"
+      settled: false
+  - alias: "Follow this speaker until it settles"
+    repeat:
+      sequence:
+        - alias: "Cooldown — absorb rapid volume changes"
+          delay:
+            seconds: "{{ cooldown | float(1) }}"
+        - alias: "Speech started meanwhile — hand the volume to the duck manager"
+          if:
+            - condition: template
+              value_template: "{{ ducking_flag_entity | default('', true) != '' and is_state(ducking_flag_entity, 'on') }}"
+          then:
+            # The speakers are lowered right now. Their volume to go back to is
+            # the one that was dialled, not the lowered one.
+            - if:
+                - condition: template
+                  value_template: "{{ is_state('input_boolean.ai_duck_guard_enabled', 'on') }}"
+              then:
+                - repeat:
+                    for_each: "{{ live_targets }}"
+                    sequence:
+                      - action: pyscript.duck_manager_update_snapshot
+                        data:
+                          entity_id: "{{ repeat.item }}"
+                          volume_level: "{{ lead_vol }}"
+                        continue_on_error: true
+                        response_variable: _duck_snap
+            - stop: "Ducking started — volume handed to the duck manager"
+        - variables:
+            lead_vol: "{{ state_attr(source_entity, 'volume_level') | float(lead_vol) }}"
+            vol_targets: >
+              {% set now_vol = state_attr(source_entity, 'volume_level') | float(lead_vol) %}
+              {% set ns = namespace(l=[]) %}
+              {% for e in live_targets %}
+                {% set v = state_attr(e, 'volume_level') %}
+                {% if v is none or ((v | float(0) - now_vol) | abs * 100) | round(1) >= tolerance | float(3) %}
+                  {% set ns.l = ns.l + [e] %}
+                {% endif %}
+              {% endfor %}
+              {{ ns.l }}
+        - alias: "Sync volume level where it differs"
+          if:
+            - condition: template
+              value_template: "{{ vol_targets | length > 0 }}"
+          then:
+            - action: media_player.volume_set
+              continue_on_error: true
+              target:
+                entity_id: "{{ vol_targets }}"
+              data:
+                volume_level: "{{ lead_vol }}"
+        - alias: "Did it move again?"
+          wait_template: >-
+            {{ (state_attr(source_entity, 'volume_level') | float(lead_vol) - lead_vol) | abs > 0.001 }}
+          timeout: "00:00:06"
+          continue_on_timeout: true
+        - variables:
+            settled: "{{ not wait.completed }}"
+      until:
+        - condition: template
+          value_template: "{{ settled or repeat.index >= 30 }}"
 
-mode: single
+# Restart: the last change of a speaker wins. In single mode, changes made
+# while a sync was running were lost.
+mode: restart
 max_exceeded: silent

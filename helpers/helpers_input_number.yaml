@@ -208,6 +208,18 @@ ai_presence_fallback_threshold:
   mode: box
   icon: mdi:motion-sensor-off
 
+# An announcement that had to wait longer than this, for example while somebody
+# was on the phone, is dropped. 0 = never too old. Alerts (priority 0 and 1) are
+# always said; blueprint instances can have their own limit ("Too old after").
+ai_tts_max_age_minutes:
+  name: "TTS - Too Old After (0 = never)"
+  min: 0
+  max: 240
+  step: 1
+  mode: box
+  unit_of_measurement: min
+  icon: mdi:timer-alert-outline
+
 # ── Ducking Controls (Dashboard V2.1) ──────────────────────────────────
 ai_duck_idle_delay:
   name: "Duck Idle Delay"

@@ -69,7 +69,7 @@ Switches the active voice assistant pipeline on a satellite when a user requests
 - Per-persona TTS voice resolved dynamically from Assist Pipeline config via dispatcher
 - Four LLM text generation modes: static, ha_text_ai, pipeline_agent, conversation_agent
 - Expertise-based proactive handoff (I-45) with separate prompts
-- Continuous conversation loop with configurable timeout
+- Continuous conversation loop with configurable timeout; a goodbye closes the mic
 - Echo guard delay prevents satellite from hearing its own greeting
 - Follow-me and ducking bypass via refcount scripts (I-45b)
 - Re-entry guard with stale timeout prevents feedback loops
@@ -135,7 +135,7 @@ Switches the active voice assistant pipeline on a satellite when a user requests
 | `echo_guard_delay` | `2` | Seconds to wait after greeting before opening mic |
 | `mic_behavior` | `llm_decides` | Mic behavior: llm_decides or single_turn |
 | `extra_system_prompt` | _(empty)_ | Custom instructions injected into conversation agent context |
-| `enable_continuous_conversation` | `false` | Keep mic open after each response without wake word |
+| `enable_continuous_conversation` | `false` | Keep mic open after each response without wake word. Ends on a goodbye, three silent turns, the timeout, or a new handoff |
 | `continuous_conversation_timeout` | `120` | Max duration for continuous conversation (seconds) |
 | `silence_media_url` | `http://homeassistant.local:8123/local/silence.wav` | Audio file for silent mic open |
 
@@ -194,6 +194,8 @@ Switches the active voice assistant pipeline on a satellite when a user requests
 
 ## Technical Notes
 
+- **How an open mic ends:** the loop watches `sensor.ai_continuous_conversation_active` and checks it again right before every reopening. `conversation_sensor.py` switches it off when you say goodbye or that you're done ("bye", "that's all for now", "adiós", "això és tot"), or when the agent says goodbye without asking anything. The agent can also do it with its own tool. Change the words with `conversation_end_phrases` (`farewells`, `finished`) in `entity_config.yaml`. Only the satellite with the open mic counts: a goodbye to another satellite, typed or on a remote doesn't end the session (`satellite` attribute of the sensor). While therapy or interview mode is on, only a goodbye as a sentence of its own ends the session.
+- **Who handed you over:** taken from the assistant the satellite was on, not from `sensor.ai_last_interaction`, which is whoever spoke last anywhere.
 - **Mode:** `restart` -- new handoff requests kill any in-progress handoff cleanly
 - **Re-entry prevention:** Processing guard boolean blocks feedback loops when farewell TTS accidentally triggers another handoff. Stale timeout auto-recovers.
 - **Watchdog:** Third trigger fires if `ai_handoff_pending` stays non-empty for 30 seconds, clearing the stuck flag.

@@ -131,6 +131,7 @@
  "input_number.ai_trace_watchdog_window_hours": 24,
  "input_number.ai_tts_default_duration": 5,
  "input_number.ai_tts_generation_buffer": 2,
+ "input_number.ai_tts_max_age_minutes": 15,
  "input_number.ai_tts_max_ambient": 3,
  "input_number.ai_tts_max_timeout": 30,
  "input_number.ai_tts_playback_buffer": 0.5,

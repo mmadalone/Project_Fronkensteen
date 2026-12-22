@@ -904,6 +904,32 @@ blueprint:
               max: 4
               step: 1
 
+        message_max_age:
+          name: Too old after (minutes)
+          description: >-
+            An announcement that has to wait, for example while somebody is on
+            the phone, is dropped when it is older than this. "Use the
+            house-wide setting" follows the AI TTS Too Old After helper;
+            alerts (priority 0 and 1) are then never too old. Pick a value or
+            type a number of minutes.
+          default: house
+          selector:
+            select:
+              custom_value: true
+              options:
+                - label: "Use the house-wide setting"
+                  value: house
+                - label: "5 minutes"
+                  value: "5"
+                - label: "15 minutes"
+                  value: "15"
+                - label: "30 minutes"
+                  value: "30"
+                - label: "60 minutes"
+                  value: "60"
+                - label: "Never too old"
+                  value: "0"
+
     # ===========================================================================
     # ⑫ INFRASTRUCTURE
     # ===========================================================================
@@ -1659,6 +1685,7 @@ actions:
       voice: "{{ dispatch_voice }}"
       voice_id: "{{ dispatch_tts_voice }}"
       priority: "{{ tts_priority | int }}"
+      max_age_minutes: !input message_max_age
       target_mode: presence
       ttl_hours: "{{ ((cooldown | float - 1) / 60) | round(2) if cooldown | float > 1 else 0.01 }}"
       volume_level: "{{ tts_output_vol | float(0) if tts_output_vol | float(0) > 0 else none }}"

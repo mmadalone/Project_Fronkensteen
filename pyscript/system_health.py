@@ -1,14 +1,17 @@
 """System health self-diagnostic — aggregated boot-time + periodic validator.
 
-Checks 8 categories: module status sensors, pyscript services (module proxy),
-critical helpers, pipeline entities, memory DB, JSON configs, TTS queue,
-promoter health.  Weighted score maps to healthy / degraded / failing.
+Checks 7 categories: module status sensors, pyscript services (registered and
+answering), helpers, pipeline entities, memory DB, JSON configs, TTS queue.
+Weighted score maps to healthy / degraded / failing.
 
 All check data is discovered dynamically at runtime:
   - Status sensors + services: scanned from /config/pyscript/*.py (RESULT_ENTITY + @service)
   - Helpers: scanned from /config/helpers_input_*.yaml (ai_* keys)
   - Pipeline entities: satellite_zones from entity_config.yaml + dispatcher attrs
   - JSON configs: listed in entity_config.yaml system_health.json_configs
+
+A category below 1.0 lists in `modules` the pyscript contexts ("file.<name>")
+whose module isn't running, so system_recovery.py can reload exactly those.
 
 Sensor:  sensor.ai_system_health
 Service: pyscript.system_health_check (supports_response: only)
@@ -44,6 +47,11 @@ WEIGHTS = {
 
 HEALTHY_THRESHOLD = 0.80
 DEGRADED_THRESHOLD = 0.50
+
+# A call without side effects: recovery_run without a category only returns the
+# engine's status. It proves that pyscript services run, not just that they're listed.
+PROBE_SERVICE = "recovery_run"
+PROBE_TIMEOUT_S = 10
 
 ICONS = {
     "healthy": "mdi:shield-check",
@@ -131,21 +139,27 @@ def _scan_pyscript_modules_sync() -> dict:
 
     Returns:
         {
-            "sensors": ["sensor.ai_dispatcher_status", ...],
-            "service_module_map": {"agent_dispatch": "sensor.ai_dispatcher_status", ...},
+            "sensors": {"sensor.ai_dispatcher_status": "file.agent_dispatcher", ...},
+            "services": {"pyscript.agent_dispatch": "file.agent_dispatcher", ...},
         }
     """
     import glob as _glob
+    import os as _os
     import re as _re
 
     re_result = _re.compile(r'^\s*(?:_?RESULT_ENTITY)\s*=\s*["\']([^"\']+)["\']', _re.MULTILINE)
-    re_service_deco = _re.compile(r'^@service', _re.MULTILINE)
-    re_func_def = _re.compile(r'^(?:async\s+)?def\s+(\w+)\s*\(', _re.MULTILINE)
+    re_service_deco = _re.compile(r'^@service\b')
+    re_service_name = _re.compile(r'^@service\s*\(\s*["\'](\w+\.\w+)["\']')
+    re_func_def = _re.compile(r'^(?:async\s+)?def\s+(\w+)\s*\(')
 
-    sensors = []
-    svc_map = {}
+    sensors = {}
+    services = {}
 
     for fpath in sorted(_glob.glob(f"{PYSCRIPT_DIR}/*.py")):
+        fname = _os.path.basename(fpath)
+        if fname.startswith("#"):
+            continue  # pyscript doesn't load these
+        module = f"file.{fname[:-3]}"
         try:
             with open(fpath, encoding="utf-8") as fh:
                 content = fh.read()
@@ -154,26 +168,27 @@ def _scan_pyscript_modules_sync() -> dict:
 
         # Extract RESULT_ENTITY
         m = re_result.search(content)
-        result_entity = m.group(1) if m else None
-        if result_entity:
-            sensors.append(result_entity)
+        if m:
+            sensors[m.group(1)] = module
 
-        # Extract @service-decorated function names
+        # Extract @service functions, or the name given in @service("domain.name")
         lines = content.split("\n")
-        i = 0
-        while i < len(lines):
-            if re_service_deco.match(lines[i]):
-                # Look at next non-empty line(s) for the def
-                for j in range(i + 1, min(i + 3, len(lines))):
-                    fm = re_func_def.match(lines[j])
-                    if fm:
-                        func_name = fm.group(1)
-                        if not func_name.startswith("_") and result_entity:
-                            svc_map[func_name] = result_entity
-                        break
-            i += 1
+        for i, line in enumerate(lines):
+            if not re_service_deco.match(line):
+                continue
+            named = re_service_name.match(line)
+            if named:
+                services[named.group(1)] = module
+                continue
+            # The def follows within a few lines (other decorators, a wrapped call)
+            for j in range(i + 1, min(i + 8, len(lines))):
+                fm = re_func_def.match(lines[j])
+                if fm:
+                    if not fm.group(1).startswith("_"):
+                        services[f"pyscript.{fm.group(1)}"] = module
+                    break
 
-    return {"sensors": sensors, "service_module_map": svc_map}
+    return {"sensors": sensors, "services": services}
 
 
 @pyscript_executor  # noqa: F821
@@ -275,8 +290,18 @@ def _pct_grade(bad: int, total: int) -> float:
     return 0.0
 
 
-def _check_status_sensors(sensors: list) -> dict:
-    """Check all discovered module RESULT_ENTITY sensors are alive."""
+def _modules_of(names: list, owners: dict) -> list:
+    """Return the sorted pyscript contexts that own these sensors or services."""
+    return sorted(set([owners[n] for n in names if n in owners]))
+
+
+def _check_status_sensors(sensors: dict) -> dict:
+    """Check all discovered module RESULT_ENTITY sensors are alive.
+
+    A missing sensor means its module never started, so one is already a fault.
+    "error" is often brief (a failed lookup), so that keeps the percentage grade.
+    The speech queue's "error" is graded by _check_tts_queue, not here as well.
+    """
     missing = []
     errors = []
     ok_count = 0
@@ -284,36 +309,93 @@ def _check_status_sensors(sensors: list) -> dict:
         val = _safe_get(sid)
         if val is None or val in ("unknown", "unavailable"):
             missing.append(sid)
-        elif val == "error":
+        elif val == "error" and sid != "sensor.ai_tts_queue_status":
             errors.append(sid)
         else:
             ok_count += 1
     bad = len(missing) + len(errors)
+    grade = _pct_grade(bad, len(sensors))
+    if missing:
+        grade = min(grade, 0.5)
     return {
-        "grade": _pct_grade(bad, len(sensors)),
+        "grade": grade,
         "total": len(sensors),
         "ok": ok_count,
         "missing": missing[:10],
         "errors": errors[:10],
+        "modules": _modules_of(missing, sensors),
     }
 
 
-def _check_services(svc_map: dict) -> dict:
-    """Check pyscript services via module-proxy (dynamically built map)."""
-    potentially_missing = []
-    ok_count = 0
-    for svc_name, module_sensor in svc_map.items():
-        val = _safe_get(module_sensor)
-        if val is None or val in ("unknown", "unavailable"):
-            potentially_missing.append(svc_name)
-        else:
-            ok_count += 1
-    bad = len(potentially_missing)
+async def _bad_service_descriptions() -> list:
+    """List services whose description has no valid `fields`.
+
+    pyscript 3.0 reads every service's description whenever it starts one. A
+    single `fields:` without content breaks every service it starts after that
+    (2026-12-12: most of them, for 2.5 hours, while all were still listed).
+    """
+    from homeassistant.helpers.service import async_get_all_descriptions
+
+    bad = []
+    descriptions = await async_get_all_descriptions(hass)  # noqa: F821
+    for domain, services in descriptions.items():
+        for name, desc in services.items():
+            if not isinstance(desc.get("fields", {}), dict):
+                bad.append(f"{domain}.{name}")
+    return bad
+
+
+async def _call_probe() -> str:
+    """Call the probe service; return "" when it answers, else the error."""
+    try:
+        await service.call("pyscript", PROBE_SERVICE, return_response=True)  # noqa: F821
+        return ""
+    except Exception as exc:
+        return str(exc)[:160] or type(exc).__name__
+
+
+async def _probe_service_calls() -> str:
+    """Return "" when a pyscript service call works, else what went wrong."""
+    if not service.has_service("pyscript", PROBE_SERVICE):  # noqa: F821
+        return ""  # reported as missing already
+    # In a task of its own: pyscript awaits a service call where it is written,
+    # so asyncio.wait_for can't put a limit on it.
+    probe = task.create(_call_probe)  # noqa: F821
+    done, pending = await task.wait({probe}, timeout=PROBE_TIMEOUT_S)  # noqa: F821
+    if pending:
+        task.cancel(probe)  # noqa: F821
+        return f"no answer within {PROBE_TIMEOUT_S} s"
+    return probe.result() or ""
+
+
+async def _check_services(services: dict) -> dict:
+    """Check every @service function is registered, and that calls get through."""
+    missing = []
+    for full_name in services:
+        domain, name = full_name.split(".", 1)
+        if not service.has_service(domain, name):  # noqa: F821
+            missing.append(full_name)
+
+    bad_descriptions = []
+    try:
+        bad_descriptions = await _bad_service_descriptions()
+    except Exception as exc:
+        log.warning("system_health: service descriptions not checked: %s", exc)  # noqa: F821
+    calls_failing = await _probe_service_calls()
+
+    grade = 1.0
+    if missing:
+        grade = min(_pct_grade(len(missing), len(services)), 0.5)
+    if bad_descriptions or calls_failing:
+        grade = 0.0
     return {
-        "grade": _pct_grade(bad, len(svc_map)),
-        "total": len(svc_map),
-        "ok": ok_count,
-        "potentially_missing": potentially_missing[:10],
+        "grade": grade,
+        "total": len(services),
+        "ok": len(services) - len(missing),
+        "potentially_missing": [n.removeprefix("pyscript.") for n in missing[:10]],
+        "bad_descriptions": bad_descriptions[:10],
+        "calls_failing": calls_failing,
+        "modules": _modules_of(missing, services),
     }
 
 
@@ -345,8 +427,13 @@ def _check_helpers(helpers: list) -> dict:
 
 
 def _check_pipeline_entities(config: dict) -> dict:
-    """Check pipeline infra: satellites from satellite_zones, TTS/STT from dispatcher."""
+    """Check pipeline infra: satellites from satellite_zones, TTS/STT from dispatcher.
+
+    An unavailable TTS/STT engine counts as a fault; an unavailable satellite
+    doesn't, because it may just be unplugged.
+    """
     entities = []
+    engines = []
     # Satellites — discovered from satellite_zones in entity_config.yaml
     for sat_id in (config.get("satellite_zones") or {}):
         entities.append(sat_id)
@@ -356,36 +443,50 @@ def _check_pipeline_entities(config: dict) -> dict:
         engine = disp_attrs.get(key)
         if engine and engine not in entities:
             entities.append(engine)
+            engines.append(engine)
 
     missing = []
+    unavailable = []
     ok_count = 0
     for eid in entities:
         val = _safe_get(eid)
         # "unknown" is normal for TTS/STT entities — only None means unregistered
         if val is None:
             missing.append(eid)
+        elif val == "unavailable" and eid in engines:
+            unavailable.append(eid)
         else:
             ok_count += 1
-    bad = len(missing)
+    bad = len(missing) + len(unavailable)
     return {
         "grade": _pct_grade(bad, len(entities)),
         "total": len(entities),
         "ok": ok_count,
         "missing": missing[:10],
+        "unavailable": unavailable[:10],
     }
 
 
 def _check_tts_queue() -> dict:
     """Check TTS queue service alive + not in error state.
 
+    "error" is the outcome of the last tts_queue_speak call; the next message
+    clears it. The module runs, so it names no module to reload: a reload would
+    drop the messages waiting in its memory, such as those held during a call.
     Speaker config file validity is covered by the json_configs category.
     """
     val = _safe_get("sensor.ai_tts_queue_status")
-    if val is None or val in ("unknown", "unavailable"):
-        return {"grade": 0.0, "service": False, "state": val or "missing"}
+    registered = service.has_service("pyscript", "tts_queue_speak")  # noqa: F821
+    module = ["file.tts_queue"]
+    if not registered or val is None or val in ("unknown", "unavailable"):
+        return {"grade": 0.0, "service": registered, "state": val or "missing", "modules": module}
     if val == "error":
-        return {"grade": 0.5, "service": True, "state": val}
-    return {"grade": 1.0, "service": True, "state": val}
+        attrs = state.getattr("sensor.ai_tts_queue_status") or {}  # noqa: F821
+        return {
+            "grade": 0.5, "service": True, "state": val, "modules": [],
+            "error": str(attrs.get("error") or "")[:160],
+        }
+    return {"grade": 1.0, "service": True, "state": val, "modules": []}
 
 
 async def _check_json_configs(manifest: dict) -> dict:
@@ -420,13 +521,13 @@ async def _check_memory_db() -> dict:
 # ─── Orchestrator ─────────────────────────────────────────────────────────────
 
 async def _run_health_check() -> dict:
-    """Run all 8 checks and compute weighted score."""
+    """Run all 7 checks and compute weighted score."""
     t0 = time.monotonic()
 
     # Dynamic discovery via file scanning (executor threads)
     scan_result = await _scan_pyscript_modules_sync()
-    discovered_sensors = scan_result.get("sensors", [])
-    svc_map = scan_result.get("service_module_map", {})
+    discovered_sensors = scan_result.get("sensors", {})
+    discovered_services = scan_result.get("services", {})
     discovered_helpers = await _scan_helper_files_sync()
 
     # entity_config.yaml — only used for satellite_zones + json_configs
@@ -436,7 +537,7 @@ async def _run_health_check() -> dict:
     # Run all checks
     cats = {
         "status_sensors": _check_status_sensors(discovered_sensors),
-        "services": _check_services(svc_map),
+        "services": await _check_services(discovered_services),
         "helpers": _check_helpers(discovered_helpers),
         "pipeline_entities": _check_pipeline_entities(full_config),
         "tts_queue": _check_tts_queue(),
@@ -481,10 +582,15 @@ def _build_sensor_attrs(result: dict) -> dict:
             attrs[f"{cat}_total"] = data["total"]
         if "ok" in data:
             attrs[f"{cat}_ok"] = data["ok"]
-        for key in ("missing", "errors", "potentially_missing", "unavailable", "invalid"):
+        for key in (
+            "missing", "errors", "potentially_missing", "unavailable", "invalid",
+            "modules", "bad_descriptions",
+        ):
             items = data.get(key, [])
             if items:
                 attrs[f"{cat}_{key}"] = items[:10]
+        if data.get("calls_failing"):
+            attrs[f"{cat}_calls_failing"] = data["calls_failing"]
     return attrs
 
 
