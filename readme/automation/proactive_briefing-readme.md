@@ -2,7 +2,7 @@
 
 # Proactive briefing -- universal (scheduled + presence)
 
-Unified briefing blueprint that replaces both `proactive_briefing_morning` and `proactive_briefing_slot`. Each instance is a user-scheduled briefing with a custom label, fully self-contained. Supports scheduled time triggers (weekday/weekend), presence-based triggers, manual dashboard triggers, and self-resetting delivery flags. Includes volume set/restore with duck guard, media player pause/resume, dispatcher toggle, and custom LLM prompt with context injection.
+Unified briefing blueprint that replaces both `proactive_briefing_morning` and `proactive_briefing_slot`. Each instance is a user-scheduled briefing with a custom label, fully self-contained. Supports scheduled time triggers (weekday/weekend), presence-based triggers, manual dashboard triggers, and self-resetting delivery flags. Includes a volume of its own for each briefing, media player pause/resume, dispatcher toggle, and custom LLM prompt with context injection.
 
 ## How It Works
 
@@ -29,23 +29,23 @@ Unified briefing blueprint that replaces both `proactive_briefing_morning` and `
                 ▼
 ┌─────────────────────────────────┐
 │ Auto-reset manual trigger       │
-│ Set TTS volume + duck guard     │
 │ Pause configured players        │
+│ Opening tune (optional)         │
 └───────────────┬─────────────────┘
                 │
                 ▼
 ┌─────────────────────────────────┐
 │ pyscript.proactive_briefing_now │
 │ (sections, prompt, context,     │
-│  dispatcher, pipeline)          │
+│  dispatcher, pipeline, volume)  │
 └───────────────┬─────────────────┘
                 │
                 ▼
 ┌─────────────────────────────────┐
 │ Set delivered flag              │
-│ Wait for TTS buffer drain      │
+│ Wait for the end of the speech  │
 │ Resume paused players           │
-│ Restore TTS volume + duck guard │
+│ Set fixed volume (if used)      │
 └─────────────────────────────────┘
 ```
 
@@ -62,7 +62,7 @@ Unified briefing blueprint that replaces both `proactive_briefing_morning` and `
 - Custom LLM briefing prompt with `{content}`, `{context}`, and `{framing}` placeholders
 - Jinja2 context template injection evaluated by HA before passing to pyscript
 - Download window control: since midnight or rolling 24 hours
-- Volume set/restore with duck guard integration
+- A volume of its own per briefing; the speaker gets its old volume back when the speech has ended
 - Media player pause/resume around briefing delivery
 - Agent dispatcher toggle with manual pipeline fallback
 - Privacy gate with tiered suppression
@@ -70,7 +70,7 @@ Unified briefing blueprint that replaces both `proactive_briefing_morning` and `
 
 ## Prerequisites
 
-- Home Assistant 2024.10.0+
+- Home Assistant 2025.7.0+
 - Pyscript integration with `proactive_briefing_now`, `duck_manager_update_snapshot` services
 - Kill switch helper (`input_boolean`)
 - Delivered flag helper (`input_boolean`) per instance
@@ -93,7 +93,7 @@ Unified briefing blueprint that replaces both `proactive_briefing_morning` and `
 | `enable_scheduled_time` | `true` | Toggle the scheduled time trigger |
 | `scheduled_time` | `07:30:00` | Primary time trigger |
 | `presence_sensors` | `[]` | Presence-based trigger sensors |
-| `manual_trigger` | *(empty)* | input_boolean for voice/dashboard trigger |
+| `manual_trigger` | `[]` | input_boolean for voice/dashboard trigger; switches itself off again. Empty = disabled |
 | `run_days` | All days | Day-of-week gate |
 | `weekend_mode` | `same_as_weekdays` | same / disabled / use_weekend_profile |
 | `weekend_days` | `sat, sun` | Days considered weekend |
@@ -146,10 +146,10 @@ Unified briefing blueprint that replaces both `proactive_briefing_morning` and `
 | Input | Default | Description |
 |-------|---------|-------------|
 | `output_speaker` | *(empty)* | TTS target (empty = auto follow presence) |
-| `tts_volume` | `0.0` | Volume before TTS (0 = don't change) |
-| `tts_volume_restore` | `0.0` | Volume after TTS (0 = don't restore) |
-| `volume_restore_delay` | `5` | Seconds to wait before restoring volume |
-| `use_duck_guard` | `true` | Update duck manager snapshot after volume changes |
+| `tts_volume` | `0.0` | Briefing volume. The speaker gets its old volume back afterwards (0 = the speaker's own volume) |
+| `tts_volume_restore` | `0.0` | Fixed volume afterwards, instead of the old one (0 = back to the old volume). Needs `output_speaker` |
+| `volume_restore_delay` | `5` | Seconds between the end of the briefing and resuming players / setting the fixed volume |
+| `use_duck_guard` | `true` | Tell the duck manager about the fixed volume set afterwards |
 | `pause_players` | `[]` | Media players to pause/resume around briefing |
 | `morning_starts_at` | `05:00:00` | Time when morning tone block begins. 00:00 = use global helper |
 | `afternoon_starts_at` | `12:00:00` | Time when afternoon tone block begins. 00:00 = use global helper |
@@ -168,9 +168,9 @@ Unified briefing blueprint that replaces both `proactive_briefing_morning` and `
 | `briefing_music_content_type` | `theme` | theme (agent intro) or chime (short cue) |
 | `compose_briefing_if_missing` | `true` | Generate a theme via FluidSynth if not in library |
 | `briefing_library_id_override` | *(empty)* | Play a specific composition by library ID |
-| `briefing_music_volume` | `0.0` | Volume for composed tune playback (0 = keep current) |
-| `briefing_delay_after` | `5` | Seconds to wait after tune before TTS |
-| `briefing_fallback_media_url` | *(empty)* | Static audio URL fallback if library is empty |
+| `briefing_music_volume` | `0.0` | Volume for the opening tune, put back afterwards (0 = same as the briefing volume) |
+| `briefing_delay_after` | `5` | Seconds between the start of the tune and preparing the briefing; at least the length of the tune |
+| `briefing_fallback_media_url` | *(empty)* | Audio URL to play if no tune is found or composed |
 
 </details>
 
@@ -202,7 +202,9 @@ Unified briefing blueprint that replaces both `proactive_briefing_morning` and `
 
 - **Mode:** `single` / `max_exceeded: silent`
 - Reset trigger bypasses all conditions via per-condition OR gates
-- Manual trigger auto-resets after 1-second delay
+- Manual trigger is switched off again after 1 second
+- On a Sonos the volume goes along with the announcement, so the speaker's own volume never changes; other speakers are set and put back (by the TTS queue for the speech, by the blueprint for the tune)
+- After queueing, the run waits for its own `tts_queue_item_completed` event (at most 60 s + 1 s per 8 characters) before it resumes players
 - Duck guard snapshot updates only fire when ducking is actively in progress
 - Pyscript call uses `continue_on_error: true`; failure is logged to logbook
 - Context template is evaluated as Jinja2 by HA before being passed to pyscript
@@ -210,6 +212,7 @@ Unified briefing blueprint that replaces both `proactive_briefing_morning` and `
 
 ## Changelog
 
+- **v1.1:** Briefing volume passed along with the speech instead of changing the speaker; players resume and the fixed volume is set only after the speech has ended; the opening tune follows the briefing volume and its fallback URL works; a library ID for the tune no longer stops the briefing; empty `manual_trigger` works and the manual trigger resets itself. Needs Home Assistant 2025.7.0
 - **v1:** Merge of morning + slot blueprints into universal design
 
 ## Author

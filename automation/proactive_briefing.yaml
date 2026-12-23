@@ -10,8 +10,9 @@ blueprint:
 
     Supports scheduled time triggers (weekday/weekend), presence-based
     triggers, manual dashboard triggers, and self-resetting delivery flags.
-    Includes volume set/restore with duck guard, media player pause/resume,
-    dispatcher toggle, and custom LLM prompt with context injection.
+    Includes a volume of its own for each briefing, media player
+    pause/resume, dispatcher toggle, and custom LLM prompt with context
+    injection.
 
     ### Triggers
     - **Scheduled** — time trigger at `scheduled_time`
@@ -21,11 +22,15 @@ blueprint:
     - **Reset** — time trigger to self-reset the delivered flag
 
     ### Recent changes
+    - **v1.1:** The briefing volume no longer changes the speaker for good,
+      and nothing is turned back or resumed before the speech has ended. The
+      opening tune uses the briefing volume unless it has its own. An empty
+      manual trigger works, and the manual trigger switches itself off again.
     - **v1:** Merge of morning + slot blueprints into universal design
   domain: automation
   source_url: https://github.com/mmadalone/Project_Fronkensteen/blob/main/automation/proactive_briefing.yaml
   homeassistant:
-    min_version: "2024.10.0"
+    min_version: "2025.7.0"
 
   input:
     # ===========================================================================
@@ -81,8 +86,8 @@ blueprint:
           name: Manual trigger
           description: >
             Optional input_boolean for voice/dashboard trigger.
-            Auto-resets after delivery. Leave empty to disable.
-          default: ""
+            Switches itself off again right away. Leave empty to disable.
+          default: []
           selector:
             entity:
               domain: input_boolean
@@ -415,9 +420,10 @@ blueprint:
               domain: media_player
 
         tts_volume:
-          name: TTS volume (before)
+          name: Briefing volume
           description: >
-            Volume set on speaker BEFORE TTS. 0 = don't change.
+            How loud the briefing is. The speaker gets its old volume back
+            when the briefing has ended. 0 = use the speaker's own volume.
           default: 0.0
           selector:
             number:
@@ -427,9 +433,10 @@ blueprint:
               mode: slider
 
         tts_volume_restore:
-          name: TTS volume (restore)
+          name: Fixed volume afterwards
           description: >
-            Volume restored AFTER TTS. 0 = don't restore.
+            Set the output speaker to this volume after the briefing, instead
+            of its old one. 0 = go back to the old volume.
           default: 0.0
           selector:
             number:
@@ -439,9 +446,10 @@ blueprint:
               mode: slider
 
         volume_restore_delay:
-          name: Volume restore delay (s)
+          name: Delay after the briefing (s)
           description: >
-            Seconds to wait before restoring volume (TTS buffer drain).
+            Seconds between the end of the briefing and resuming the players
+            (and setting the fixed volume, if used).
           default: 5
           selector:
             number:
@@ -453,7 +461,7 @@ blueprint:
         use_duck_guard:
           name: Use duck guard
           description: >
-            Update duck manager snapshot after volume changes.
+            Tell the duck manager about the fixed volume set afterwards.
           default: true
           selector:
             boolean: {}
@@ -538,7 +546,8 @@ blueprint:
         briefing_music_volume:
           name: Music volume
           description: >
-            Volume for composed tune playback (0.0–1.0). 0 = keep current volume.
+            Volume for the opening tune. The speaker gets its old volume back
+            afterwards. 0 = same as the briefing volume.
           default: 0.0
           selector:
             number:
@@ -548,9 +557,10 @@ blueprint:
               mode: slider
 
         briefing_delay_after:
-          name: Pause after tune (seconds)
+          name: Time for the tune (seconds)
           description: >
-            Seconds to wait after the tune finishes before TTS.
+            Seconds between the start of the tune and preparing the briefing.
+            Set it at least as long as the tune.
           default: 5
           selector:
             number:
@@ -562,7 +572,7 @@ blueprint:
         briefing_fallback_media_url:
           name: Fallback audio URL
           description: >
-            Static audio URL to play if the library is empty and compose is off.
+            Static audio URL to play if no tune is found or composed.
             Leave empty to skip music silently.
           default: ""
           selector:
@@ -708,6 +718,8 @@ variables:
   v_afternoon_starts_at: !input afternoon_starts_at
   v_evening_starts_at: !input evening_starts_at
   v_bypass_ducking: !input bypass_ducking
+  # Marks this run's speech in the queue's completion event
+  run_tag: "{{ this.entity_id }}_{{ now().timestamp() }}"
 
   # Evaluate context_template (Jinja2 → string)
   v_context: >-
@@ -906,42 +918,12 @@ actions:
       - alias: "Wait 1 seconds"
         delay:
           seconds: 1
-      - alias: "Auto-reset manual trigger boolean"
-        action: pyscript.set_sensor_value
-        data:
-          entity_id: "{{ v_manual_trigger }}"
-          value: "off"
-          icon: "mdi:check-circle"
-          friendly_name: "AI Briefing Delivered Flag"
-
-  # ── 3. Set TTS volume on output speaker (if > 0) → duck guard ─────────
-  - alias: "Set TTS volume before briefing"
-    if:
-      - condition: template
-        value_template: >-
-          {{ v_tts_volume | float(0) > 0
-             and v_output_speaker | default('') | length > 0 }}
-    then:
-      - alias: "Set speaker volume before briefing TTS"
-        action: media_player.volume_set
+      - alias: "Switch the manual trigger off again"
+        action: input_boolean.turn_off
         target:
-          entity_id: "{{ v_output_speaker }}"
-        data:
-          volume_level: "{{ v_tts_volume }}"
-      - alias: "Update duck snapshot if active (pre-briefing)"
-        if:
-          - condition: template
-            value_template: >-
-              {{ v_use_duck_guard
-                 and is_state(v_duck_guard, 'on')
-                 and is_state(v_ducking_flag, 'on') }}
-        then:
-          - alias: "Sync duck snapshot with pre-briefing volume"
-            action: pyscript.duck_manager_update_snapshot
-            data:
-              entity_id: "{{ v_output_speaker }}"
-              volume_level: "{{ v_tts_volume }}"
-            continue_on_error: true
+          entity_id: "{{ v_manual_trigger }}"
+
+  # ── 3. (The volume goes along with the speech, see step 5) ─────────────
 
   # ── 4a. Auto-pause output speaker if it's currently playing ───────────
   - alias: "Auto-pause output speaker if playing"
@@ -979,6 +961,10 @@ actions:
       v_briefing_music_agent: !input briefing_music_agent
       v_briefing_music_type: !input briefing_music_content_type
       v_compose_briefing_if_missing: !input compose_briefing_if_missing
+      tune_volume: >-
+        {{ v_briefing_volume | float(0) if v_briefing_volume | float(0) > 0
+           else v_tts_volume | float(0) }}
+      tune_media: ""
   - alias: "Briefing music gate"
     if:
       - condition: template
@@ -986,153 +972,115 @@ actions:
           {{ v_enable_briefing_music
              and v_output_speaker | default('') | length > 0 }}
     then:
-      - alias: "3-tier music resolution"
-        choose:
-          # ── Tier 1: Library ID override ──────────────────────────────
-          - alias: "Tier 1 — play by library ID override"
-            conditions:
-              - condition: template
-                value_template: >-
-                  {{ v_briefing_library_id | default('') | length > 0 }}
-            sequence:
-              - alias: "Set music volume if configured"
-                if:
-                  - condition: template
-                    value_template: >-
-                      {{ v_briefing_volume | float(0) > 0 }}
-                then:
-                  - action: media_player.volume_set
-                    target:
-                      entity_id: "{{ v_output_speaker }}"
-                    data:
-                      volume_level: "{{ v_briefing_volume }}"
-                    continue_on_error: true
-              - alias: "Play library composition by ID"
-                action: pyscript.music_library_play
-                data:
-                  library_id: "{{ v_briefing_library_id }}"
-                  player: "{{ v_output_speaker }}"
-                  volume: "{{ v_briefing_volume | float(0) }}"
-                continue_on_error: true
-              - delay:
-                  seconds: "{{ v_briefing_delay_after | int(5) }}"
-
-          # ── Tier 2: Auto-resolve (existing logic) ───────────────────
-          - alias: "Tier 2 — auto-resolve agent theme"
-            conditions:
-              - condition: template
-                value_template: "{{ v_briefing_library_id | default('') | length == 0 }}"
-            sequence:
-              - alias: "Look up agent theme in library"
-                action: pyscript.music_compose_get
-                response_variable: briefing_theme
-                data:
-                  agent: "{{ v_briefing_music_agent if v_briefing_music_agent else 'rick' }}"
-                  content_type: "{{ v_briefing_music_type }}"
-                continue_on_error: true
-
-              - alias: "Play theme or compose if missing"
-                choose:
-                  - alias: "Theme found"
-                    conditions:
-                      - condition: template
-                        value_template: >-
-                          {{ (briefing_theme | default({})).get('status', '') in ['ok', 'staging'] }}
-                    sequence:
-                      - alias: "Set music volume if configured"
-                        if:
-                          - condition: template
-                            value_template: >-
-                              {{ v_briefing_volume | float(0) > 0 }}
-                        then:
-                          - action: media_player.volume_set
-                            target:
-                              entity_id: "{{ v_output_speaker }}"
-                            data:
-                              volume_level: "{{ v_briefing_volume }}"
-                            continue_on_error: true
-                      - action: media_player.play_media
-                        target:
-                          entity_id: "{{ v_output_speaker }}"
-                        data:
-                          media_content_id: >-
-                            {{ (briefing_theme | default({})).get('file_path', '') | replace('/config/www/', '/local/') }}
-                          media_content_type: "music"
-                          announce: true
-                        continue_on_error: true
-                      - delay:
-                          seconds: "{{ v_briefing_delay_after | int(5) }}"
-
-                  - alias: "Theme not found — compose locally"
-                    conditions:
-                      - condition: template
-                        value_template: >-
-                          {{ (briefing_theme | default({})).get('status', '') == 'not_found'
-                             and v_compose_briefing_if_missing }}
-                    sequence:
-                      - action: pyscript.music_compose_local
-                        response_variable: local_briefing_theme
-                        data:
-                          agent: "{{ v_briefing_music_agent if v_briefing_music_agent else 'rick' }}"
-                          content_type: "{{ v_briefing_music_type }}"
-                          duration_s: 5.0
-                        continue_on_error: true
-                      - if:
-                          - condition: template
-                            value_template: >-
-                              {{ (local_briefing_theme | default({})).get('status', '') == 'ok' }}
-                        then:
-                          - alias: "Set music volume if configured"
-                            if:
-                              - condition: template
-                                value_template: >-
-                                  {{ v_briefing_volume | float(0) > 0 }}
-                            then:
-                              - action: media_player.volume_set
-                                target:
-                                  entity_id: "{{ v_output_speaker }}"
-                                data:
-                                  volume_level: "{{ v_briefing_volume }}"
-                                continue_on_error: true
-                          - action: media_player.play_media
-                            target:
-                              entity_id: "{{ v_output_speaker }}"
-                            data:
-                              media_content_id: >-
-                                {{ (local_briefing_theme | default({})).get('file_path', '') | replace('/config/www/', '/local/') }}
-                              media_content_type: "music"
-                              announce: true
-                            continue_on_error: true
-                          - delay:
-                              seconds: "{{ v_briefing_delay_after | int(5) }}"
-
-        default:
-          - alias: "Tier 3 — Fallback static audio"
+      # Tier 1 and 2: a tune from the library, by ID or by agent
+      - alias: "Look up the tune in the library"
+        action: pyscript.music_compose_get
+        response_variable: briefing_theme
+        data:
+          library_id: "{{ v_briefing_library_id | default('', true) }}"
+          agent: "{{ v_briefing_music_agent if v_briefing_music_agent else 'rick' }}"
+          content_type: "{{ v_briefing_music_type }}"
+        continue_on_error: true
+      - alias: "Use the tune from the library"
+        if:
+          - condition: template
+            value_template: >-
+              {{ (briefing_theme | default({}, true)).get('status', '') in ['ok', 'staging'] }}
+        then:
+          - alias: "Remember the library tune"
+            variables:
+              tune_media: >-
+                {{ (briefing_theme | default({}, true)).get('file_path', '')
+                   | replace('/config/www/', '/local/') }}
+      - alias: "No tune for this agent: compose one"
+        if:
+          - condition: template
+            value_template: >-
+              {{ tune_media | length == 0
+                 and v_briefing_library_id | default('', true) | length == 0
+                 and (briefing_theme | default({}, true)).get('status', '') == 'not_found'
+                 and v_compose_briefing_if_missing }}
+        then:
+          - alias: "Compose the tune"
+            action: pyscript.music_compose_local
+            response_variable: local_briefing_theme
+            data:
+              agent: "{{ v_briefing_music_agent if v_briefing_music_agent else 'rick' }}"
+              content_type: "{{ v_briefing_music_type }}"
+              duration_s: 5.0
+            continue_on_error: true
+          - alias: "Remember the composed tune"
             if:
               - condition: template
                 value_template: >-
-                  {{ v_briefing_fallback_url | default('') | length > 0 }}
+                  {{ (local_briefing_theme | default({}, true)).get('status', '') == 'ok' }}
             then:
-              - if:
-                  - condition: template
-                    value_template: "{{ v_briefing_volume | float(0) > 0 }}"
-                then:
-                  - action: media_player.volume_set
-                    target:
-                      entity_id: "{{ v_output_speaker }}"
-                    data:
-                      volume_level: "{{ v_briefing_volume }}"
-                    continue_on_error: true
-              - action: media_player.play_media
+              - alias: "Use the composed tune"
+                variables:
+                  tune_media: >-
+                    {{ (local_briefing_theme | default({}, true)).get('file_path', '')
+                       | replace('/config/www/', '/local/') }}
+      # Tier 3: the fallback URL
+      - alias: "Still no tune: use the fallback URL"
+        if:
+          - condition: template
+            value_template: "{{ tune_media | length == 0 }}"
+        then:
+          - alias: "Remember the fallback URL"
+            variables:
+              tune_media: "{{ v_briefing_fallback_url | default('', true) }}"
+
+      - alias: "Play the tune"
+        if:
+          - condition: template
+            value_template: "{{ tune_media | length > 0 }}"
+        then:
+          # A Sonos takes the volume along with the announcement. Any other
+          # speaker is set to it, and put back after the tune.
+          - alias: "How to set the tune's volume"
+            variables:
+              tune_on_sonos: "{{ v_output_speaker in integration_entities('sonos') }}"
+              tune_sets_speaker: "{{ tune_volume | float(0) > 0 and not tune_on_sonos }}"
+              volume_before_tune: "{{ state_attr(v_output_speaker, 'volume_level') | float(-1) }}"
+          - alias: "Set the speaker to the tune's volume"
+            if:
+              - condition: template
+                value_template: "{{ tune_sets_speaker }}"
+            then:
+              - alias: "Set the tune's volume"
+                action: media_player.volume_set
                 target:
                   entity_id: "{{ v_output_speaker }}"
                 data:
-                  media_content_id: "{{ v_briefing_fallback_url }}"
-                  media_content_type: "music"
-                  announce: true
+                  volume_level: "{{ tune_volume }}"
                 continue_on_error: true
-              - delay:
-                  seconds: "{{ v_briefing_delay_after | int(5) }}"
+          - alias: "Start the tune"
+            action: media_player.play_media
+            target:
+              entity_id: "{{ v_output_speaker }}"
+            data:
+              media_content_id: "{{ tune_media }}"
+              media_content_type: "music"
+              announce: true
+              extra: >-
+                {{ {'volume': (tune_volume | float(0) * 100) | round | int}
+                   if tune_on_sonos and tune_volume | float(0) > 0 else {} }}
+            continue_on_error: true
+          - alias: "Let the tune play"
+            delay:
+              seconds: "{{ v_briefing_delay_after | int(5) }}"
+          - alias: "Put the speaker's volume back"
+            if:
+              - condition: template
+                value_template: "{{ tune_sets_speaker and volume_before_tune | float(-1) >= 0 }}"
+            then:
+              - alias: "Set the old volume"
+                action: media_player.volume_set
+                target:
+                  entity_id: "{{ v_output_speaker }}"
+                data:
+                  volume_level: "{{ volume_before_tune }}"
+                continue_on_error: true
 
   # ── 5. Call pyscript.proactive_briefing_now ─────────────────────────────
   - alias: "Deliver briefing via pyscript"
@@ -1152,6 +1100,12 @@ actions:
       afternoon_starts_at: "{{ v_afternoon_starts_at }}"
       evening_starts_at: "{{ v_evening_starts_at }}"
       duck: "{{ not v_bypass_ducking }}"
+      tts_volume: "{{ v_tts_volume | float(0) }}"
+      # With a fixed volume afterwards (step 9), that one counts
+      restore_volume: >-
+        {{ v_tts_volume_restore | float(0) <= 0
+           or v_output_speaker | default('') | length == 0 }}
+      completion_tag: "{{ run_tag }}"
     response_variable: briefing_result
 
   - alias: "Log if briefing pyscript call failed"
@@ -1175,8 +1129,24 @@ actions:
       icon: "mdi:check-circle"
       friendly_name: "AI Briefing Delivered Flag"
 
-  # ── 7. Wait for TTS buffer drain ──────────────────────────────────────
-  - alias: "Wait for TTS buffer drain before restore"
+  # ── 7. Wait for the end of the speech ─────────────────────────────────
+  # The service returns when the speech is queued, not when it has been heard.
+  - alias: "Wait until the briefing has been spoken"
+    if:
+      - condition: template
+        value_template: "{{ (briefing_result | default({}, true)).get('tts_ok', false) }}"
+    then:
+      - alias: "Wait for the end of this briefing"
+        wait_for_trigger:
+          - trigger: event
+            event_type: tts_queue_item_completed
+            event_data:
+              briefing_tag: "{{ run_tag }}"
+        # Speech runs at 11 characters or more per second
+        timeout:
+          seconds: "{{ 60 + (briefing_result.get('speech_length', 0) | int(0) / 8) | int }}"
+        continue_on_timeout: true
+  - alias: "Delay after the briefing"
     delay:
       seconds: "{{ v_volume_restore_delay | int(5) }}"
 
@@ -1204,15 +1174,15 @@ actions:
           entity_id: !input pause_players
         continue_on_error: true
 
-  # ── 9. Restore TTS volume (if > 0) → duck guard ──────────────────────
-  - alias: "Restore TTS volume after briefing"
+  # ── 9. Fixed volume afterwards (if > 0) → duck guard ──────────────────────
+  - alias: "Set the fixed volume after the briefing"
     if:
       - condition: template
         value_template: >-
           {{ v_tts_volume_restore | float(0) > 0
              and v_output_speaker | default('') | length > 0 }}
     then:
-      - alias: "Restore speaker volume after briefing TTS"
+      - alias: "Set the fixed speaker volume"
         action: media_player.volume_set
         target:
           entity_id: "{{ v_output_speaker }}"

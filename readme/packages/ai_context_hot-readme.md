@@ -30,8 +30,8 @@ This package reads from a wide range of entities across the system:
 - **Weather:** the weather entity from `sensor.ai_weather_sources` (published by `state_bridge.py`): `entity_config.yaml` `weather_entity`, else the met.no entity (the "Forecast Home" weather HA's onboarding creates), else the first weather entity; until that sensor is published after a restart, the met.no entity directly
 - **Temperature history:** `sensor.ai_outside_temperature_24h` / `_min` / `_max` (`ai_history_context.yaml`) for the "Temp last 24h" line, fed by `sensor.ai_outside_temperature`: `entity_config.yaml` `weather_temperature_entity`, else the weather entity's own temperature (°F is converted to °C)
 - **Next alarm:** `sensor.ai_person_phones` (`pyscript/person_phones.py`) — each person's Companion App `next_alarm` sensor; with two or more alarms, each line names the person
-- **Calendar:** `input_text.ai_calendar_today_summary`, `input_text.ai_calendar_tomorrow_summary`
-- **Email:** `input_number.ai_email_priority_count`
+- **Calendar:** `input_text.ai_calendar_today_summary_<person>` / `_tomorrow_summary_<person>`, else `sensor.ai_calendar_today_summary` / `_tomorrow_summary`. The line reads `Title at 19:30 (in 1h 22m)`, without the end time
+- **Email:** `sensor.ai_email_priority_count` (unread priority emails)
 - **Focus:** `sensor.workshop_hours_today`, `input_boolean.ai_focus_mode`, `input_datetime.ai_last_meal_time`
 - **Projects:** `sensor.ai_project_hot_context_line` (`full_text` attribute for untruncated content)
 - **Memory:** `sensor.ai_memory_context` (configurable via `ai_memory_context_enabled`, `ai_memory_context_summary_limit`, `ai_memory_context_mood_limit`, `ai_memory_context_max_chars`; system-activity summaries auto-filtered)

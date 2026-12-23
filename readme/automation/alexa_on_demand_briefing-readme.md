@@ -111,7 +111,7 @@ Thin orchestration layer triggered by Alexa-exposed `input_boolean` entities. Tw
 | `echo_speakers` | _(empty)_ | Speakers the area match may pick from. Empty = the TTS queue's speakers (`sensor.ai_tts_speaker_map`). |
 | `echo_wait_seconds` | `8` (0-15) | How long to wait for Alexa Media Player to report which Echo you spoke to before falling back to presence. 0 = don't wait. Only used when the speaker list has rows or the area match is on. A trigger that doesn't come from Alexa (dashboard button, another automation) also waits this long, and if someone spoke to an Echo in the 6 seconds before it, the briefing plays in that Echo's room. |
 | `fallback_speaker` | _(empty)_ | Optional. Plays here when the Echo gives no speaker and presence finds nobody or is down; also used with Bypass follow-me. Empty = the house no-presence speaker |
-| `tts_volume` | `0.0` | Volume for TTS delivery. 0 = let pyscript handle it |
+| `tts_volume` | `0.0` | Volume for TTS delivery; the speaker gets its old volume back afterwards. 0 = the speaker's own volume |
 | `morning_starts_at` | `05:00:00` | Time when morning tone block begins. 00:00 = use global helper |
 | `afternoon_starts_at` | `12:00:00` | Time when afternoon tone block begins. 00:00 = use global helper |
 | `evening_starts_at` | `17:00:00` | Time when evening tone block begins. 00:00 = use global helper |

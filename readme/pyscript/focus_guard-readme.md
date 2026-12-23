@@ -42,7 +42,7 @@ Task 20 of the Voice Context Architecture. Evaluates 6 nudge conditions every 15
 - `input_datetime.ai_focus_guard_snooze_until` — Snooze expiry timestamp
 - FP2 zone sensors from `entity_config.yaml` `fp2_zones`, looked up by zone name: `workshop` (focus zone) and `living_room`, `kitchen`, `bathroom`, `bed`, `main_room` (break zones). No entity IDs in the module.
 - Voice satellites from `entity_config.yaml` `satellite_zones`; the workshop satellite is the default.
-- `input_text.ai_calendar_today_summary` — Calendar data for appointment proximity checks
+- `sensor.ai_calendar_today_summary` — Calendar data for appointment proximity checks (`19:30 Title` or `19:30-20:15 Title`; the end time is not part of the name)
 - `person.miquel` / `person.jessica` — Home/away state for social nudge
 
 ## Package Pairing

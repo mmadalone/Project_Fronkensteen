@@ -277,8 +277,12 @@ def _parse_first_calendar_event(cal_raw: str, now_hour: int, now_minute: int) ->
     for part in cal_raw.split("|"):
         part = part.strip()
         if len(part) >= 6 and part[2:3] == ":":
+            # "(Day 2/3)": the start time belongs to the first day only
+            if "(Day " in part and "(Day 1/" not in part:
+                continue
             time_str = part[:5]
-            desc = part[6:].strip()
+            # "19:30 Title" or "19:30-20:15 Title"
+            desc = (part[11:] if part[5:6] == "-" else part[6:]).strip()
             try:
                 h = int(time_str[:2])
                 m = int(time_str[3:5])

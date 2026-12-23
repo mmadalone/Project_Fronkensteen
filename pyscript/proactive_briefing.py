@@ -6,6 +6,7 @@ into a personalized briefing. Supports full mode (LLM reformulation +
 ElevenLabs TTS) and stripped mode (raw text + fallback TTS) based on
 remaining budget. Driven by the unified proactive_briefing.yaml blueprint.
 """
+import asyncio
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -34,7 +35,7 @@ from shared_utils import build_result_entity_name, resolve_active_user
 #   1. Greeting     — time-aware greeting (pure Python)
 #   2. Weather      — from the weather entity on sensor.ai_weather_sources
 #   3. Calendar     — from L2 (calendar_today:{person}) / L1 helper
-#   4. Email        — from input_number.ai_email_priority_count
+#   4. Email        — from sensor.ai_email_priority_count
 #   5. Schedule     — first upcoming event advisory
 #   6. Household    — unusual smart home states (user-configured entities)
 #   7. Memory       — mood highlights from whisper network (L2, last 24h)
@@ -180,26 +181,34 @@ def _briefing_framing(
         afternoon_m = _get_afternoon_minutes()
     if not evening_m:
         evening_m = _get_evening_minutes()
+    # Same words at every time of day: without them the evening's "day-in-review"
+    # made the agents tell about events that had yet to start as if they were over.
+    clock_rule = (
+        f" It is now {now_minutes // 60:02d}:{now_minutes % 60:02d}. Never "
+        "describe an event that is still to come as started or finished, and "
+        "don't hint at coming events that aren't in the information below."
+    )
     if now_minutes < morning_m:
-        return (
+        framing = (
             "This is a late-night briefing. The user is still up past midnight. "
             "Frame it as a day-in-review and wind-down. Don't present tomorrow's "
             "schedule as something imminent — focus on wrapping up."
         )
     elif now_minutes < afternoon_m:
-        return (
+        framing = (
             "This is a morning briefing. Set the tone for the day ahead."
         )
     elif now_minutes < evening_m:
-        return (
+        framing = (
             "This is an afternoon update. Frame it as a mid-day check-in."
         )
     else:
-        return (
+        framing = (
             "This is an evening briefing. Frame it as a day-in-review and "
             "wind-down. Don't present tomorrow's schedule as something "
-            "imminent — focus on wrapping up today."
+            "imminent."
         )
+    return framing + clock_rule
 
 
 def _verbosity_word_range() -> str:
@@ -304,33 +313,99 @@ def _extract_speech_from_response(resp: dict) -> str:
 
 
 @pyscript_compile  # noqa: F821
-def _parse_first_timed_event(
-    cal_raw: str, now_hour: int, now_minute: int,
-) -> tuple:
-    """Parse first upcoming timed event from compact calendar string.
+def _split_calendar_today(cal_raw: str, now_minutes: int) -> dict:
+    """Sort today's events by the clock.
 
-    Calendar format: "10:00 Dentist | 14:00 Meeting | All day: Holiday"
-    Returns: (time_str, description) or (None, None).
+    Input is the compact line of calendar_promote.py:
+    "10:00-10:30 Dentist | 14:00 Meeting | All day: Holiday", with
+    "(Day 2/3)" behind an event that spans several days.
+    Returns lists of {"title", "start", "end", "start_m"} under "earlier",
+    "now", "later" and "all_day". "start" / "end" are "" when the event has
+    no such time today. Events without any time go under "all_day".
     """
-    if not cal_raw:
-        return (None, None)
+    import re as _re
 
-    now_mins = now_hour * 60 + now_minute
-
-    for part in cal_raw.split("|"):
+    out = {"earlier": [], "now": [], "later": [], "all_day": []}
+    for part in (cal_raw or "").split("|"):
         part = part.strip()
-        if len(part) >= 6 and part[2:3] == ":":
-            time_str = part[:5]
-            desc = part[6:].strip()
-            try:
-                h = int(time_str[:2])
-                m = int(time_str[3:5])
-                if h * 60 + m > now_mins:
-                    return (time_str, desc)
-            except (ValueError, TypeError):
-                continue
+        if not part:
+            continue
+        if part.lower().startswith("all day:"):
+            out["all_day"].append(
+                {"title": part[8:].strip(), "start": "", "end": "", "start_m": 0})
+            continue
+        m = _re.match(r"(\d\d):(\d\d)(?:-(\d\d):(\d\d))?\s+(.+)$", part)
+        if not m:
+            # The line is cut off at 250 characters: a piece that breaks off
+            # inside its time says nothing useful.
+            if not part.endswith("..."):
+                out["all_day"].append(
+                    {"title": part, "start": "", "end": "", "start_m": 0})
+            continue
+        start = f"{m[1]}:{m[2]}"
+        start_m = int(m[1]) * 60 + int(m[2])
+        end = f"{m[3]}:{m[4]}" if m[3] else ""
+        end_m = int(m[3]) * 60 + int(m[4]) if m[3] else None
+        title = m[5].strip()
 
-    return (None, None)
+        # Several days: the start time belongs to the first day only, the end
+        # time to the last day only.
+        d = _re.search(r"\(Day (\d+)/(\d+)\)$", title)
+        day, days = (int(d[1]), int(d[2])) if d else (1, 1)
+        if day > 1 and day == days and end_m == 0:
+            continue  # ended at midnight: not an event of today
+        if day > 1:
+            start, start_m = "", -1
+        if day < days or (end_m is not None and end_m <= start_m):
+            end, end_m = "", 24 * 60
+
+        event = {"title": title, "start": start, "end": end, "start_m": start_m}
+        if start_m > now_minutes:
+            out["later"].append(event)
+        elif start_m == now_minutes or (end_m is not None and now_minutes < end_m):
+            out["now"].append(event)
+        else:
+            out["earlier"].append(event)
+
+    out["later"].sort(key=lambda e: e["start_m"])
+    return out
+
+
+@pyscript_compile  # noqa: F821
+def _calendar_text(events: dict, is_evening: bool) -> str:
+    """Calendar section: what has been, what is going on, what is still to come."""
+    earlier, ongoing = events["earlier"], events["now"]
+    later, all_day = events["later"], events["all_day"]
+    first = f"{later[0]['title']} at {later[0]['start']}" if later else ""
+
+    # The day is still ahead
+    if later and not earlier and not ongoing and not is_evening:
+        count = len(later) + len(all_day)
+        if count == 1:
+            return f"You have 1 event today. {first}."
+        return f"You have {count} events today. First up: {first}."
+
+    parts = []
+    if len(earlier) == 1:
+        parts.append(f"Earlier today you had {earlier[0]['title']}.")
+    elif earlier:
+        parts.append(f"Earlier today you had {len(earlier)} events.")
+    if ongoing:
+        names = [
+            e["title"] + (f", until {e['end']}" if e["end"] else "")
+            for e in ongoing
+        ]
+        parts.append(f"Going on now: {'; '.join(names)}.")
+    if len(later) == 1:
+        parts.append(f"Still to come today: {first}.")
+    elif later:
+        parts.append(
+            f"Still to come today: {len(later)} events. First up: {first}.")
+    if all_day:
+        parts.append(f"All day today: {'; '.join([e['title'] for e in all_day])}.")
+    if earlier and not ongoing and not later:
+        parts.append("Nothing else is planned for today.")
+    return " ".join(parts)
 
 
 @pyscript_compile  # noqa: F821
@@ -392,38 +467,34 @@ async def _section_calendar(now_minutes: int = 0, evening_m: int = 0) -> str:
     ):
         return ""
 
-    events = [e.strip() for e in cal_raw.split("|") if e.strip()]
-    count = len(events)
-
-    if count == 0:
-        return ""
-
-    # Evening: past-tense summary — don't list events as upcoming
-    if now_minutes >= (evening_m or _get_evening_minutes()):
-        if count == 1:
-            return f"You had 1 event today: {events[0]}."
-        return f"You had {count} events today."
-
-    now = datetime.now()
-    first_time, first_desc = _parse_first_timed_event(
-        cal_raw, now.hour, now.minute,
+    return _calendar_text(
+        _split_calendar_today(cal_raw, now_minutes),
+        now_minutes >= (evening_m or _get_evening_minutes()),
     )
 
-    if first_time and first_desc:
-        if count == 1:
-            return f"You have 1 event today. {first_desc} at {first_time}."
-        return (
-            f"You have {count} events today. "
-            f"First up: {first_desc} at {first_time}."
-        )
 
-    if count == 1:
-        return f"You have 1 event today: {events[0]}."
-    return f"You have {count} events today."
+async def _section_email() -> str:
+    """Build email section from the unread priority emails (Task 18b).
 
+    email_promote.py counts them in the mailbox first; if that fails, the
+    sensor's last number is used.
+    """
+    if hass.services.has_service("pyscript", "email_refresh_count"):  # noqa: F821
+        # pyscript awaits an async function the moment it is called, which
+        # leaves wait_for nothing to time. to_thread hands it the pending
+        # call instead (same as conversation_with_timeout).
+        def _count_now():
+            return service.call(  # noqa: F821
+                "pyscript", "email_refresh_count", return_response=True)
 
-async def _section_email(now_minutes: int = 0, evening_m: int = 0) -> str:
-    """Build email section from priority count helper (Task 18b)."""
+        try:
+            await asyncio.wait_for(asyncio.to_thread(_count_now), timeout=10)
+        except Exception as exc:
+            log.warning(  # noqa: F821
+                f"proactive_briefing: emails not counted "
+                f"({type(exc).__name__}), using the last number"
+            )
+
     try:
         count = int(float(
             state.get("sensor.ai_email_priority_count") or 0  # noqa: F821
@@ -433,14 +504,10 @@ async def _section_email(now_minutes: int = 0, evening_m: int = 0) -> str:
 
     if count <= 0:
         return ""
-
-    plural = "s" if count > 1 else ""
-    if now_minutes >= (evening_m or _get_evening_minutes()):
-        return f"{count} unread priority email{plural}."
-    return f"{count} priority email{plural} overnight."
+    return f"{count} unread priority email{'s' if count > 1 else ''}."
 
 
-async def _section_schedule() -> str:
+async def _section_schedule(now_minutes: int = 0) -> str:
     """Build schedule advisory from today's calendar data.
 
     Checks next timed event and suggests prep timing if imminent.
@@ -457,38 +524,25 @@ async def _section_schedule() -> str:
     ):
         return ""
 
-    now = datetime.now()
-    first_time, first_desc = _parse_first_timed_event(
-        cal_raw, now.hour, now.minute,
-    )
-
-    if not first_time or not first_desc:
+    later = _split_calendar_today(cal_raw, now_minutes)["later"]
+    if not later:
         return ""
 
-    # Compute minutes until event
-    try:
-        h = int(first_time[:2])
-        m = int(first_time[3:5])
-        diff = (h * 60 + m) - (now.hour * 60 + now.minute)
-
-        if diff <= 0:
-            return ""
-        if diff <= 60:
-            return (
-                f"Your {first_desc} is in about {diff} minutes. "
-                "Time to start getting ready."
-            )
-        if diff <= 120:
-            hrs = diff // 60
-            mins = diff % 60
-            if mins > 0:
-                return (
-                    f"Your {first_desc} is in about "
-                    f"{hrs} hour and {mins} minutes."
-                )
-            return f"Your {first_desc} is in about {hrs} hour."
-    except (ValueError, TypeError):
-        pass
+    event = f"Your {later[0]['title']} at {later[0]['start']}"
+    diff = later[0]["start_m"] - now_minutes
+    if diff <= 60:
+        plural = "s" if diff > 1 else ""
+        return (
+            f"{event} is in about {diff} minute{plural}. "
+            "Time to start getting ready."
+        )
+    if diff <= 120:
+        hrs = "1 hour" if diff < 120 else "2 hours"
+        mins = diff % 60
+        if mins > 0:
+            plural = "s" if mins > 1 else ""
+            return f"{event} is in about {hrs} and {mins} minute{plural}."
+        return f"{event} is in about {hrs}."
 
     return ""
 
@@ -805,7 +859,7 @@ async def _assemble_briefing(
     # ── 4. Email ──
     if "email" in enabled:
         try:
-            text = await _section_email(now_minutes, evening_m)
+            text = await _section_email()
             sections["email"] = text
             if text:
                 parts.append(text)
@@ -816,7 +870,7 @@ async def _assemble_briefing(
     # ── 5. Schedule advisory ──
     if "schedule" in enabled:
         try:
-            text = await _section_schedule()
+            text = await _section_schedule(now_minutes)
             sections["schedule"] = text
             if text:
                 parts.append(text)
@@ -914,6 +968,8 @@ async def _deliver_briefing(
     afternoon_m: int = 0,
     evening_m: int = 0,
     duck: bool = True,
+    restore_volume: bool = True,
+    completion_tag: str = "",
 ) -> dict:
     """Full delivery pipeline.
 
@@ -1146,6 +1202,11 @@ async def _deliver_briefing(
             tts_kwargs["fallback_speaker"] = fallback_speaker
         if tts_volume and float(tts_volume) > 0:
             tts_kwargs["volume_level"] = float(tts_volume)
+            # The queue puts the old volume back once the speech has ended
+            tts_kwargs["restore_volume"] = restore_volume
+        if completion_tag:
+            # Comes back in tts_queue_item_completed: the caller's own speech
+            tts_kwargs["metadata"] = {"briefing_tag": completion_tag}
         try:
             tts_call = pyscript.tts_queue_speak(**tts_kwargs)  # noqa: F821
             tts_resp = await tts_call
@@ -1332,6 +1393,8 @@ async def proactive_briefing_now(
     afternoon_starts_at: str = "00:00:00",
     evening_starts_at: str = "00:00:00",
     duck: bool = True,
+    restore_volume: bool = True,
+    completion_tag: str = "",
     # Backward compat (deprecated — use *_starts_at time strings)
     morning_hour: int = 0,
     afternoon_hour: int = 0,
@@ -1411,7 +1474,8 @@ async def proactive_briefing_now(
       tts_volume:
         name: TTS volume
         description: >-
-          Volume level passed to tts_queue_speak. 0 = don't set.
+          Volume for the briefing (0.0-1.0). A Sonos plays only the briefing
+          at this volume; other speakers are set to it. 0 = don't set.
         default: 0.0
         selector:
           number:
@@ -1477,12 +1541,30 @@ async def proactive_briefing_now(
         default: true
         selector:
           boolean: {}
+      restore_volume:
+        name: Restore volume
+        description: >-
+          Put the speaker's old volume back after the briefing. Only used
+          when a TTS volume is set.
+        default: true
+        selector:
+          boolean: {}
+      completion_tag:
+        name: Completion tag
+        description: >-
+          Returned as briefing_tag in the tts_queue_item_completed event, so
+          the caller can wait for the end of this briefing. Empty = no tag.
+        default: ""
+        selector:
+          text: {}
     """
     # Normalize use_dispatcher (may arrive as string from YAML)
     if isinstance(use_dispatcher, str):
         use_dispatcher = use_dispatcher.lower() in ("true", "1", "yes", "on")
     if isinstance(duck, str):
         duck = duck.lower() in ("true", "1", "yes", "on")
+    if isinstance(restore_volume, str):
+        restore_volume = restore_volume.lower() in ("true", "1", "yes", "on")
 
     # Backward compat: old integer hour params → time string conversion
     if morning_starts_at in ("00:00:00", "00:00", "") and int(morning_hour or 0):
@@ -1526,6 +1608,8 @@ async def proactive_briefing_now(
         afternoon_m=_afternoon_m,
         evening_m=_evening_m,
         duck=duck,
+        restore_volume=restore_volume,
+        completion_tag=completion_tag,
     )
 
     elapsed = round((time.monotonic() - t_start) * 1000, 1)

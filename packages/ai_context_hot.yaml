@@ -442,11 +442,14 @@ template:
               {%- set now_ts = as_timestamp(now()) -%}
               {%- set today_s = now().strftime('%Y-%m-%d') -%}
               {%- for e in events -%}
-                {%- if not evns.found and e | length >= 6 and e[2:3] == ':' -%}
+                {#- "(Day 2/3)": the start time belongs to the first day only -#}
+                {%- if not evns.found and e | length >= 6 and e[2:3] == ':'
+                      and ('(Day ' not in e or '(Day 1/' in e) -%}
                   {%- set evt_ts = as_timestamp(strptime(today_s ~ ' ' ~ e[:5], '%Y-%m-%d %H:%M'), 0) -%}
                   {%- if evt_ts > now_ts -%}
                     {%- set evns.found = true -%}
-                    {%- set evns.label = e[6:] ~ ' at ' ~ e[:5] -%}
+                    {#- "19:30 Title" or "19:30-20:15 Title" -#}
+                    {%- set evns.label = (e[12:] if e[5:6] == '-' else e[6:]) ~ ' at ' ~ e[:5] -%}
                     {%- set diff_m = ((evt_ts - now_ts) / 60) | int -%}
                     {%- if diff_m >= 60 -%}
                       {%- set evns.countdown = (diff_m // 60) ~ 'h ' ~ (diff_m % 60) ~ 'm' -%}
@@ -472,7 +475,7 @@ template:
               {%- if now().hour >= 20 and cal_tmrw not in ['', 'none', 'unknown', 'unavailable', 'No events'] -%}
                 {%- set first_tmrw = cal_tmrw.split(' | ')[0] -%}
                 {%- if first_tmrw | length >= 6 and first_tmrw[2:3] == ':' -%}
-                  {%- set sns.parts = sns.parts + ['Tomorrow: ' ~ first_tmrw[6:] ~ ' at ' ~ first_tmrw[:5]] -%}
+                  {%- set sns.parts = sns.parts + ['Tomorrow: ' ~ (first_tmrw[12:] if first_tmrw[5:6] == '-' else first_tmrw[6:]) ~ ' at ' ~ first_tmrw[:5]] -%}
                 {%- endif -%}
               {%- endif -%}
             {%- endif -%}
