@@ -44,6 +44,10 @@ blueprint:
 
     ### Recent changes
 
+    - **v1.2 (2026-12):** Quick changes right after each other (mute and unmute,
+      up and back) no longer leave a slow speaker behind. An Echo reports 2-5
+      seconds late, and the sync took its old state for the current one. A late
+      report no longer counts as a change by you, during speech either.
     - **v1.1 (2026-12):** Turning a speaker down to 0 no longer mutes the
       others (that mute travelled back, and stayed when you turned the volume
       up again). Turning a muted speaker up by hand ends the mute. The sync
@@ -403,6 +407,23 @@ variables:
   # (recorded 2026-12-20: dial at 20%, put back to 5%).
   own_echo: "{{ (this.attributes.current | default(0) | int(0)) > 0 and not by_hand }}"
 
+  # Did a run of ours end moments ago, or was one still busy? Then the linked
+  # speakers may not have reported yet what we told them (an Echo takes 2-5 s),
+  # and their state in HA can't be used to decide that nothing needs sending.
+  # The automation's own state is written whenever a run starts or ends.
+  # Only after a change by hand: sending again because of our own change coming
+  # back would mark the speaker as ours for 5 more seconds, and a turn of its
+  # dial in that time would no longer count as the user's.
+  just_sent: >-
+    {{ by_hand and ((this.attributes.current | default(0) | int(0)) > 0
+                    or (now().timestamp() - as_timestamp(this.last_updated, 0)) < 15) }}
+
+  # The mute really changed, and didn't just appear with a speaker coming back
+  mute_flipped: >-
+    {{ is_mute_trigger and trigger.from_state is not none
+       and trigger.from_state.attributes.is_volume_muted | default(none) is boolean
+       and trigger.from_state.attributes.is_volume_muted != source_muted }}
+
   # Turned up by hand while muted
   ends_mute: >-
     {{ is_volume_trigger and by_hand and source_muted and unmute_on_raise
@@ -410,6 +431,25 @@ variables:
        and trigger.from_state.attributes.volume_level is defined
        and trigger.from_state.attributes.volume_level is not none
        and source_vol > (trigger.from_state.attributes.volume_level | float(0)) + 0.001 }}
+
+  # A slow speaker that only now reports what we told it: it agrees with all the
+  # others, and its last report was from before our last run or caused by us. HA
+  # stops marking such a report as ours after 5 seconds. Nothing to do, and a
+  # run for it would cancel the one that follows the speaker being turned.
+  # (An Echo that is muted reports volume 0, so then only the mute counts.)
+  late_report: >-
+    {% set ns = namespace(same=true) %}
+    {% for e in live_targets %}
+      {% set v = state_attr(e, 'volume_level') %}
+      {% if (not source_muted and (v is none or (v | float(0) - source_vol) | abs > 0.011))
+            or state_attr(e, 'is_volume_muted') | default(false, true) | bool(false) != source_muted %}
+        {% set ns.same = false %}
+      {% endif %}
+    {% endfor %}
+    {{ just_sent and ns.same and not ends_mute and trigger.from_state is not none
+       and (trigger.from_state.context.parent_id is not none
+            or as_timestamp(trigger.from_state.last_updated, 0)
+               < as_timestamp(this.attributes.last_triggered, 0) - 1) }}
 
   is_ducking: "{{ ducking_flag_entity | default('', true) != '' and is_state(ducking_flag_entity, 'on') }}"
 
@@ -449,7 +489,7 @@ variables:
 conditions:
   - alias: "Not our own change coming back"
     condition: template
-    value_template: "{{ not own_echo }}"
+    value_template: "{{ not own_echo and not late_report }}"
 
   - alias: "There is a linked speaker to sync to"
     condition: template
@@ -514,7 +554,7 @@ actions:
       - alias: "Report a volume change, if manual override is allowed"
         if:
           - condition: template
-            value_template: "{{ duck_manual_override and is_volume_trigger }}"
+            value_template: "{{ duck_manual_override and is_volume_trigger and by_hand }}"
         then:
           - action: pyscript.duck_manager_mark_user_adjusted
             data:
@@ -522,6 +562,25 @@ actions:
               detected: true
             continue_on_error: true
             response_variable: _duck_mark
+      # This run cancelled one that was still following the same turn of the
+      # dial, so it hands the volume to the duck manager in its place.
+      - alias: "Turned further while speech started — hand the volume over"
+        if:
+          - condition: template
+            value_template: >-
+              {{ is_volume_trigger and by_hand and direction_allowed
+                 and (this.attributes.current | default(0) | int(0)) > 0
+                 and is_state('input_boolean.ai_duck_guard_enabled', 'on') }}
+        then:
+          - repeat:
+              for_each: "{{ live_targets }}"
+              sequence:
+                - action: pyscript.duck_manager_update_snapshot
+                  data:
+                    entity_id: "{{ repeat.item }}"
+                    volume_level: "{{ source_vol }}"
+                  continue_on_error: true
+                  response_variable: _duck_snap
       - stop: "Ducking active — sync blocked"
 
   # 2) Turned up by hand while muted: the sound comes back
@@ -552,7 +611,8 @@ actions:
             {% set ns = namespace(l=[]) %}
             {% for e in live_targets %}
               {% set m = state_attr(e, 'is_volume_muted') %}
-              {% if m is not none and m | bool(false) != source_muted | bool(false) %}
+              {% if m is not none and (m | bool(false) != source_muted | bool(false)
+                                       or (just_sent and (mute_flipped or ends_mute))) %}
                 {% set ns.l = ns.l + [e] %}
               {% endif %}
             {% endfor %}
@@ -614,12 +674,13 @@ actions:
             - stop: "Ducking started — volume handed to the duck manager"
         - variables:
             lead_vol: "{{ state_attr(source_entity, 'volume_level') | float(lead_vol) }}"
+            # After an earlier call of ours: to all of them, whatever they report
             vol_targets: >
               {% set now_vol = state_attr(source_entity, 'volume_level') | float(lead_vol) %}
               {% set ns = namespace(l=[]) %}
               {% for e in live_targets %}
                 {% set v = state_attr(e, 'volume_level') %}
-                {% if v is none or ((v | float(0) - now_vol) | abs * 100) | round(1) >= tolerance | float(3) %}
+                {% if v is none or just_sent or repeat.index > 1 or ((v | float(0) - now_vol) | abs * 100) | round(1) >= tolerance | float(3) %}
                   {% set ns.l = ns.l + [e] %}
                 {% endif %}
               {% endfor %}
