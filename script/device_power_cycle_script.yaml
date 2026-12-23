@@ -1,5 +1,5 @@
 blueprint:
-  name: "Device Power Cycle (v2.0.0)"
+  name: "Device Power Cycle (v2.0.1)"
   author: madalone
   description: >-
     # Device Power Cycle
@@ -9,8 +9,8 @@ blueprint:
 
     Optional safety: with a power sensor it leaves a device alone that is
     already switched off (drawing almost nothing), so a deliberate shutdown
-    stays off. It retries until the switch is really back on, and says so if
-    it is not.
+    stays off. Without a power reading it doesn't cut the power at all. It
+    retries until the switch is really back on, and says so if it is not.
 
     Works as the last remedy of the Device Rescue blueprint. Returns
     `cycled` (true/false) and `detail`.
@@ -19,6 +19,10 @@ blueprint:
     blueprint instead.
 
     ### Recent changes
+
+    - **v2.0.1:** With a power sensor that has no reading, it waits up to 30 s
+      for one and then leaves the power alone, with a notification. Before, it
+      cut the power without checking.
 
     - **v2.0.0:** Power check, leave-off option, switch-on retries,
       announcements, notification when it does not come back on, response.
@@ -77,7 +81,8 @@ blueprint:
         power_sensor:
           name: "Power sensor"
           description: >-
-            The plug's power reading in W. Empty = no power check.
+            The plug's power reading in W. Without a reading the power is not
+            cut. Empty = no power check.
           default: ""
           selector:
             entity:
@@ -98,7 +103,8 @@ blueprint:
         leave_off:
           name: "Leave it alone when the switch is off"
           description: >-
-            Off = a switch that is off gets switched on at the end anyway.
+            Off = a switch that is off gets switched on at the end anyway,
+            unless the power check leaves the device alone.
           default: false
           selector:
             boolean:
@@ -198,7 +204,8 @@ blueprint:
       icon: mdi:bell
       collapsed: true
       description: >-
-        Only when the switch does not come back on.
+        Only when the switch does not come back on, or when the power was not cut
+        because there is no power reading.
       input:
         persistent:
           name: "Persistent notification"
@@ -255,11 +262,27 @@ sequence:
       - stop: "The switch is unavailable"
         response_variable: result
 
+  # Device Rescue counts a skipped power cycle as used, so a short gap in the
+  # readings gets some time to end. No wait when the answer is already known.
+  - alias: "Wait for a power reading"
+    if:
+      - condition: template
+        value_template: >-
+          {{ v_power != '' and not is_number(states(v_power))
+             and not (v_leave_off and is_state(target_switch, 'off')) }}
+    then:
+      - wait_template: "{{ is_number(states(v_power)) }}"
+        timeout:
+          seconds: 30
+        continue_on_timeout: true
+
   - alias: "Leave a device alone that is already off"
     variables:
+      # Read once, so both checks below judge the same value. Empty = no number
+      reading: "{{ states(v_power) if v_power != '' and is_number(states(v_power)) else '' }}"
       off_reason: >-
         {% if v_leave_off and is_state(target_switch, 'off') %}the switch is off
-        {% elif v_power != '' and has_value(v_power) and states(v_power) | float(0) < v_min_power | float(4) %}it draws only {{ states(v_power) }} W, so it is switched off
+        {% elif v_power != '' and is_number(reading) and reading | float(0) < v_min_power | float(4) %}it draws only {{ reading }} W, so it is switched off
         {% endif %}
   - if:
       - condition: template
@@ -281,6 +304,37 @@ sequence:
       - variables:
           result: {cycled: false, detail: "{{ off_reason | trim }}"}
       - stop: "Left alone"
+        response_variable: result
+
+  # Without a reading (unavailable, unknown, not a number) the device may be
+  # switched off on purpose: never cut its power blind.
+  - alias: "Is there a power reading?"
+    if:
+      - condition: template
+        value_template: "{{ v_power != '' and not is_number(reading) }}"
+    then:
+      - variables:
+          note: "{{ v_name }}: the power was not cut, because its power reading is unavailable ({{ v_power }})."
+      - if:
+          - condition: template
+            value_template: "{{ v_persistent }}"
+        then:
+          - action: persistent_notification.create
+            data:
+              title: "Power cycle skipped: {{ v_name }}"
+              message: "{{ now().strftime('%H:%M') }}: {{ note }}"
+      - if:
+          - condition: template
+            value_template: "{{ v_notify | trim != '' }}"
+        then:
+          - action: "{{ v_notify | trim }}"
+            continue_on_error: true
+            data:
+              title: "Power cycle skipped: {{ v_name }}"
+              message: "{{ note }}"
+      - variables:
+          result: {cycled: false, detail: "the power reading is unavailable"}
+      - stop: "The power reading is unavailable"
         response_variable: result
 
   - if:
