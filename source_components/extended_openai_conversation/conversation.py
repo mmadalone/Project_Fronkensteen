@@ -617,7 +617,9 @@ class ExtendedOpenAIAgentEntity(
 
             aliases = []
             if entity and entity.aliases:
-                aliases = entity.aliases
+                # Newer HA versions put a marker in this list that stands for
+                # the entity's own name (ComputedNameType). It isn't text.
+                aliases = [a for a in entity.aliases if isinstance(a, str)]
 
             exposed_entities.append(
                 {

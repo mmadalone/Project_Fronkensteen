@@ -38,6 +38,10 @@ When the primary model returns a transient error (429 rate limit, 5xx upstream f
 | **Token params** | Extracted `_token_kwargs_for_model()` helper re-evaluates `max_tokens` vs `max_completion_tokens` for the fallback model |
 | **Device info** | `DeviceInfo.model` shows `primary → fallback` in the integration overview when a fallback is configured (e.g., `meta-llama/llama-4-maverick → openai/gpt-4o-mini`) |
 
+### Fixed: Device Aliases Without Home Assistant's Marker (`conversation.py`)
+
+Newer Home Assistant versions keep a marker (`ComputedNameType`) in an entity's alias list that stands for the entity's own name. Upstream passes the list on as it is, so prompts that print `entity.aliases` showed `ComputedNameType._singleton` for almost every device. `get_exposed_entities()` now only passes on aliases that are text. Prompts don't need to change, and older Home Assistant versions work as before.
+
 ### Changes to `conversation.py`
 
 | Section | What Changed |
